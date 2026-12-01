@@ -304,7 +304,7 @@ jobs:
       - uses: ./.github/actions/setup-environment
         with:
           setup-go: "true"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
       # The token turns on zizmor's online audits, which check each pin's
@@ -346,6 +346,22 @@ jobs:
           persist-credentials: false
       - name: Check guide size budgets
         run: make lint-claude-md
+
+  # No path filter: a renamed test anywhere is a stale citation.
+  security-model-lint:
+    name: Lint · Security model
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-environment
+        with:
+          setup-go: "true"
+      - name: Check the security model
+        run: make lint-security-model
 
   design-lint:
     name: Lint · Design
@@ -438,10 +454,13 @@ jobs:
       # The login shell's tests read SSH_AUTH_SOCK, so its value keys their
       # cached results, and on macOS launchd sets a new path on every boot.
       # -short: a sweep a test shrinks under it runs whole in the stress workflow.
+      # GORACE drops the race detector's one-second sleep in every clean exit,
+      # paid by each test binary and each helper that inherits the environment.
       - name: Run race tests
         if: ${{ !(matrix.os == 'windows' && matrix.arch == 'arm64') }}
         working-directory: ./sidecar
         env:
+          GORACE: atexit_sleep_ms=0
           SSH_AUTH_SOCK: ""
         run: go test -race -short -gcflags='modernc.org/...=-d=checkptr=0' ./...
       - name: Run CLI tests
@@ -451,6 +470,8 @@ jobs:
       - name: Run CLI race tests
         if: ${{ !(matrix.os == 'windows' && matrix.arch == 'arm64') }}
         working-directory: ./cli
+        env:
+          GORACE: atexit_sleep_ms=0
         run: go test -race ./...
       # The tools run in CI and on maintainers' machines, never on Windows.
       - name: Run tools tests

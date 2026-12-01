@@ -14,38 +14,37 @@
 
 // The folders sandboxed commands may read, and read and write: the always
 // grants, a chat's own, and what no grant opens. The one reader of the
-// sandboxFoldersWatch gauge and the folderGrant and folderRevoke mutations.
+// sandboxFoldersStateWatch state watch and the folderGrant and folderRevoke mutations.
 // The watch sends the whole list again on each change from any window, so
-// nothing is asked again. A grant runs under `chatGrantsContext`, since a chat
-// grant is a chat rule and the composer's list of them must ask again too.
+// nothing is asked again.
 import { useCallback, useState } from 'react';
 import { useMutation } from 'urql';
 import type { CombinedError } from 'urql';
 
 import { graphql } from '@/gql';
-import type { GrantDuration, SandboxFoldersWatchSubscription } from '@/gql/graphql';
-import { chatGrantsContext } from '@/lib/chat-grants';
-import { perFrame, useWatchSubscription } from '@/lib/graphql/use-watch-subscription';
+import type { GrantDuration, SandboxFoldersStateWatchSubscription } from '@/gql/graphql';
+import { savedUnread } from '@/lib/graphql/refusal';
+import { stateWatchReducer } from '@/lib/graphql/state-watch';
+import { useFoldedSubscription } from '@/lib/graphql/use-folded-subscription';
 
-const SandboxFoldersWatchDocument = graphql(`
-  subscription SandboxFoldersWatch($chatID: ChatID) {
-    sandboxFoldersWatch(chatID: $chatID) {
+const SandboxFoldersStateWatchDocument = graphql(`
+  subscription SandboxFoldersStateWatch($chatID: ChatID) {
+    sandboxFoldersStateWatch(chatID: $chatID) {
       always {
         id
         path
         write
-        refused
+        refusal
       }
       chat {
         id
         path
         write
-        refused
+        refusal
       }
       never
       closed
       wide
-      rulesHeld
     }
   }
 `);
@@ -59,18 +58,18 @@ const FolderGrantMutation = graphql(`
 `);
 
 const FolderRevokeMutation = graphql(`
-  mutation FolderRevoke($id: String!) {
-    folderRevoke(id: $id) {
+  mutation FolderRevoke($chatID: ChatID, $id: String!, $duration: GrantDuration!) {
+    folderRevoke(chatID: $chatID, id: $id, duration: $duration) {
       wide
     }
   }
 `);
 
-type Folders = SandboxFoldersWatchSubscription['sandboxFoldersWatch'];
+type Folders = SandboxFoldersStateWatchSubscription['sandboxFoldersStateWatch'];
 export type SandboxFolder = Folders['always'][number];
 
-// A gauge: the last frame is the whole state.
-const lastFolders = perFrame<SandboxFoldersWatchSubscription, Folders>((_, data) => data.sandboxFoldersWatch);
+// A state watch: the last frame is the whole state.
+const lastFolders = stateWatchReducer((data: SandboxFoldersStateWatchSubscription) => data.sandboxFoldersStateWatch);
 
 /** A refused grant: the sidecar's reason, and the folder to grant instead when it names one (a link's target, or the disk's spelling). */
 export type GrantRefusal = { message: string; target: string | null };
@@ -90,8 +89,6 @@ export type SandboxFolders = {
   closed: string[] | undefined;
   /** The folders a read grant of which reads more than a project, resolved. */
   wide: string[] | undefined;
-  /** The file holds a rule Kstack cannot read, so the sidecar refuses every Remove. */
-  rulesHeld: boolean;
   granting: boolean;
   /** The ids whose Remove is in flight. */
   revoking: ReadonlySet<string>;
@@ -101,15 +98,16 @@ export type SandboxFolders = {
   revokeError: string | null;
   /** Grants path; resolves whether the sidecar took it. */
   grant: (path: string, write: boolean, duration: GrantDuration) => Promise<boolean>;
-  revoke: (id: string) => Promise<void>;
+  /** Revokes the grant id: the chat's for `Chat`, else an always one. */
+  revoke: (id: string, duration: GrantDuration) => Promise<void>;
 };
 
 export function useSandboxFolders(chatID?: string): SandboxFolders {
   const chat = chatID ?? null;
   // Unshared: a form mounting beside a list already open (the transcript's
   // offer under the composer's grants) would otherwise wait for the next change.
-  const { data: folders } = useWatchSubscription(
-    { query: SandboxFoldersWatchDocument, variables: { chatID: chat } },
+  const { data: folders } = useFoldedSubscription(
+    { query: SandboxFoldersStateWatchDocument, variables: { chatID: chat } },
     lastFolders,
     { unshared: true },
   );
@@ -124,28 +122,28 @@ export function useSandboxFolders(chatID?: string): SandboxFolders {
     async (path: string, write: boolean, duration: GrantDuration) => {
       setGranting(true);
       setGrantError(null);
-      const { error } = await grantMutation({ chatID: chat, path, write, duration }, chatGrantsContext);
+      const { error } = await grantMutation({ chatID: chat, path, write, duration });
       setGranting(false);
       if (error) setGrantError(refusalOf(error));
-      return !error;
+      return !error || savedUnread(error);
     },
     [grantMutation, chat],
   );
 
   const revoke = useCallback(
-    async (id: string) => {
+    async (id: string, duration: GrantDuration) => {
       // Removes of different grants overlap, so each settles its own id.
       setRevoking((prev) => new Set(prev).add(id));
       setRevokeError(null);
-      const { error } = await revokeMutation({ id });
+      const { error } = await revokeMutation({ chatID: chat, id, duration });
       setRevoking((prev) => {
         const next = new Set(prev);
         next.delete(id);
         return next;
       });
-      if (error) setRevokeError(error.graphQLErrors[0]?.message ?? error.message);
+      if (error) setRevokeError(refusalOf(error).message);
     },
-    [revokeMutation],
+    [revokeMutation, chat],
   );
 
   return {
@@ -154,7 +152,6 @@ export function useSandboxFolders(chatID?: string): SandboxFolders {
     never: folders?.never,
     closed: folders?.closed,
     wide: folders?.wide,
-    rulesHeld: folders?.rulesHeld ?? false,
     granting,
     revoking,
     grantError,

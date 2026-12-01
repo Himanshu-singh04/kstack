@@ -99,19 +99,19 @@ models:
   Event:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.Event
 
-  # The event watches' envelope. Its own two-value enum rather than DeltaFrameType: the
+  # The event watches' envelope. Its own two-value enum rather than CollectionWatchFrameType: the
   # log is append-only, so Added/Modified/Deleted would advertise transitions that
   # can never arrive.
-  EventWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.EventWatchFrame
+  EventFeedFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.EventFeedFrame
 
-  EventFrameType:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.EventFrameType
+  EventFeedFrameType:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.EventFeedFrameType
 
   EventType:
     model: github.com/amorey/beehive.EventType
 
-  # The generic reconcile-schedule gauge (next-requeue countdown), decoupled from
+  # The generic reconcile-schedule state watch (next-requeue countdown), decoupled from
   # the cluster/list watch. Binds 1:1 to the Go type.
   Schedule:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.Schedule
@@ -119,24 +119,24 @@ models:
   ConditionStatus:
     model: github.com/amorey/beehive.ConditionStatus
 
-  # The delta watches. DeltaFrameType binds to the shared internal/lib/apimeta type — more
+  # The collection watches. CollectionWatchFrameType binds to the shared internal/lib/apimeta type — more
   # than one service streams delta frames, and gqlgen binds one enum to one Go type, so
   # a per-service definition would make every frame wrapper's `type` field a resolver.
   # The frame wrappers bind 1:1 to the types the watch pumps emit.
-  DeltaFrameType:
-    model: github.com/kstackhq/kstack/sidecar/internal/lib/apimeta.DeltaFrameType
+  CollectionWatchFrameType:
+    model: github.com/kstackhq/kstack/sidecar/internal/lib/apimeta.CollectionWatchFrameType
 
-  ClusterWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterWatchFrame
+  ClusterCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCollectionWatchFrame
 
-  ClusterDataRateSeriesFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterDataRateSeriesFrame
+  ClusterDataRateSampleFeedFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterDataRateSampleFeedFrame
 
   ClusterDataRateSample:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterDataRateSample
 
-  ClusterCacheWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheWatchFrame
+  ClusterCacheCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheCollectionWatchFrame
 
   ClusterCache:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCache
@@ -165,8 +165,8 @@ models:
       # record written before it decodes as syncing; this resolver is the one negation.
       syncEnabled:
         resolver: true
-  ClusterCachedKindWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedKindWatchFrame
+  ClusterCachedKindCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedKindCollectionWatchFrame
   ClusterCacheHealth:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheHealth
   UnhealthyKindRef:
@@ -175,8 +175,8 @@ models:
   ClusterCacheStats:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheStats
 
-  ClusterCacheSyncStatus:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheSyncStatus
+  ClusterCacheSyncState:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheSyncState
   ClusterCacheDiscoveryStatus:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCacheDiscoveryStatus
   ClusterCacheKindSyncStatus:
@@ -185,8 +185,8 @@ models:
   ClusterCachedDataKind:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataKind
 
-  ClusterCachedDataKindWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataKindWatchFrame
+  ClusterCachedDataKindCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataKindCollectionWatchFrame
 
   # Mapped like every other cached-data type: an unmapped schema type autobinds into
   # graph/model, and cluster would then import it — the layering this block exists to hold.
@@ -198,8 +198,8 @@ models:
   ClusterCachedDataEvent:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataEvent
 
-  ClusterCachedDataEventWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataEventWatchFrame
+  ClusterCachedDataEventCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataEventCollectionWatchFrame
 
   # creationTimestamp autobinds like the event timestamps above. rawJSON autobinds to the
   # RawJSON field too: the body is already read by the time the record exists — the watch
@@ -208,8 +208,8 @@ models:
   ClusterCachedDataObject:
     model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataObject
 
-  ClusterCachedDataObjectWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataObjectWatchFrame
+  ClusterCachedDataObjectCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/cluster.ClusterCachedDataObjectCollectionWatchFrame
 
   # --- Models ---
   # The dialect a provider speaks, named for the API. Every member binds to its
@@ -264,8 +264,13 @@ models:
     model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.CloudRequest
   RequestDetail:
     model: github.com/kstackhq/kstack/sidecar/internal/tools.Detail
+  # principal is "" on a stored action that names none, which the wire
+  # serves as null.
   PermissionAction:
     model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.PermissionAction
+    fields:
+      principal:
+        resolver: true
 
   # --- Memory ---
   # The memory types bind 1:1 into internal/services/memory, like the chat ones.
@@ -275,8 +280,8 @@ models:
   Memory:
     model: github.com/kstackhq/kstack/sidecar/internal/services/memory.Memory
 
-  MemoryWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/memory.MemoryWatchFrame
+  MemoryCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/services/memory.MemoryCollectionWatchFrame
 
   MemoryAuthor:
     model: github.com/kstackhq/kstack/sidecar/internal/services/memory.Author
@@ -551,8 +556,8 @@ models:
   Chat:
     model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.Chat
 
-  SandboxStatus:
-    model: github.com/kstackhq/kstack/sidecar/internal/run/sandbox.Status
+  SandboxState:
+    model: github.com/kstackhq/kstack/sidecar/internal/run/sandbox.State
 
   # The stored vocabulary is lower-case (the Messages API's own), so each enum member
   # binds to the constant that carries it.
@@ -596,11 +601,11 @@ models:
       Other:
         value: github.com/kstackhq/kstack/sidecar/internal/agent/chat.FailureOther
 
-  ChatWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.ChatWatchFrame
+  ChatCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.ChatCollectionWatchFrame
 
-  ChatMessageWatchFrame:
-    model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.ChatMessageWatchFrame
+  ChatMessageCollectionWatchFrame:
+    model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.ChatMessageCollectionWatchFrame
 
   ChatMessage:
     model: github.com/kstackhq/kstack/sidecar/internal/agent/chat.ChatMessage
@@ -628,8 +633,6 @@ models:
         resolver: true
 
   # --- Sandbox ---
-  SettingsRefusal:
-    model: github.com/kstackhq/kstack/sidecar/internal/lib/jsonsettings.Refusal
   EnvVar:
     model: github.com/kstackhq/kstack/sidecar/internal/services/envvars.Var
     fields:
@@ -670,26 +673,37 @@ models:
         value: github.com/kstackhq/kstack/sidecar/internal/services/toolsettings.GroupAgents
 
   # --- Permissions ---
-  PermissionClass:
-    model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Class
+  PermissionAccessLevel:
+    model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.AccessLevel
     enum_values:
-      ReadInside:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.ReadInside
-      WriteInside:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.WriteInside
-      NewHost:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.NewHost
-      UpstreamWrite:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.UpstreamWrite
+      Read:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Read
+      DataRead:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.DataRead
+      Write:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Write
+      AccessControl:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.AccessControl
       Destructive:
         value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Destructive
-      SecretRead:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.SecretRead
+      Reach:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Reach
+  PermissionPrincipal:
+    model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Principal
+    enum_values:
+      Chat:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Chat
+      Subagent:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Subagent
+      Monitor:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Monitor
+      Console:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Console
   PermissionTarget:
     model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Target
     enum_values:
-      Cluster:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Cluster
+      Kubernetes:
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Kubernetes
       AWS:
         value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.AWS
       GitHub:
@@ -702,11 +716,11 @@ models:
     model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Mode
     enum_values:
       ReadOnly:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.ReadOnly
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.ModeReadOnly
       Ask:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Ask
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.ModeAsk
       Auto:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Auto
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.ModeAuto
   PermissionEffect:
     model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Effect
     enum_values:
@@ -715,21 +729,26 @@ models:
       Deny:
         value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Deny
       Ask:
-        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.AskFor
+        value: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Ask
   PermissionModeSource:
     model: github.com/kstackhq/kstack/sidecar/internal/services/settings.ModeSource
     enum_values:
-      Refused:
-        value: github.com/kstackhq/kstack/sidecar/internal/services/settings.SourceRefused
       Entry:
         value: github.com/kstackhq/kstack/sidecar/internal/services/settings.SourceEntry
       Default:
         value: github.com/kstackhq/kstack/sidecar/internal/services/settings.SourceDefault
-  # line binds to the rule's Line method.
+  # principal and target are "*" for every one, which the wire serves as
+  # null, and line names a cluster by its record's kube-context, so all three
+  # are resolved.
   PermissionRule:
     model: github.com/kstackhq/kstack/sidecar/internal/run/permissions.Rule
-  PermissionContextMode:
-    model: github.com/kstackhq/kstack/sidecar/internal/services/settings.ContextModeState
+    fields:
+      principal:
+        resolver: true
+      target:
+        resolver: true
+      line:
+        resolver: true
 
   # --- Kstack account ---
   # The state binds to connectors.State, which holds no token; both fields are

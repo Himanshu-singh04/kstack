@@ -17,7 +17,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -80,26 +79,21 @@ import (
 
 // --- Cluster ---
 
-// The clusters query maps the beehive records including the nil → null
+// The cluster collection watch maps the beehive records including the nil → null
 // convention for unset/never-probed pointer fields.
-func TestClustersQuery(t *testing.T) {
-	data := clustersQueryData(t, `{ clusters {
-		id
+func TestClusterCollectionWatchMapsTheRecords(t *testing.T) {
+	srv := newTestServer(t, clusterFixtures())
+	clusters := clusterSnapshot(t, srv.URL, `
 		updatedAt
 		spec { name syncEnabled enabled monitoringEnabled source { kubeconfig { context } } }
 		status {
 			source { kubeconfig { cluster { name entry { server insecureSkipTLSVerify } } user { name } isPresent isDefault } }
 			server { uid version endpoint }
 			principal { username groups }
-		}
-	} }`)
+		}`)
+	require.Len(t, clusters, 2)
 
-	clusters, ok := data["clusters"].([]any)
-	if !ok || len(clusters) != 2 {
-		t.Fatalf("want 2 clusters, got: %v", data["clusters"])
-	}
-
-	probed := clusters[0].(map[string]any)
+	probed := clusters["1"]
 	spec := probed["spec"].(map[string]any)
 	if spec["name"] != "Production" || spec["syncEnabled"] != true || spec["enabled"] != true {
 		t.Errorf("probed cluster spec: %v", spec)
@@ -122,7 +116,7 @@ func TestClustersQuery(t *testing.T) {
 		t.Errorf("probed kubeconfig cluster: %v", c)
 	}
 
-	unprobed := clusters[1].(map[string]any)
+	unprobed := clusters["2"]
 	if name := unprobed["spec"].(map[string]any)["name"]; name != nil {
 		t.Errorf("unset name should be null, got: %v", name)
 	}
@@ -155,30 +149,10 @@ func TestClusterEventsResolver(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	query := `{ cluster(id: "` + string(id) + `") {
-		events(category: "connection") { id category type reason message count firstAt lastAt }
-	} }`
-	body, _ := json.Marshal(map[string]string{"query": query})
-	raw := postGQL(t, srv.URL, string(body))
-
-	var resp struct {
-		Data struct {
-			Cluster struct {
-				Events []map[string]any `json:"events"`
-			} `json:"cluster"`
-		}
-		Errors []struct{ Message string }
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		t.Fatalf("decode %s: %v", raw, err)
-	}
-	if len(resp.Errors) > 0 {
-		t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-	}
-	if len(resp.Data.Cluster.Events) != 1 {
-		t.Fatalf("want 1 event, got %d: %s", len(resp.Data.Cluster.Events), raw)
-	}
-	ev := resp.Data.Cluster.Events[0]
+	events := clusterSnapshot(t, srv.URL,
+		`events(category: "connection") { id category type reason message count firstAt lastAt }`)[string(id)]["events"].([]any)
+	require.Len(t, events, 1)
+	ev := events[0].(map[string]any)
 	if ev["id"] != "1" {
 		t.Errorf("id: want the run's decimal-string id, got %v", ev["id"])
 	}
@@ -193,43 +167,14 @@ func TestClusterEventsResolver(t *testing.T) {
 	}
 }
 
-// The cluster query returns the record for a tracked id.
-func TestClusterQueryByID(t *testing.T) {
-	data := clustersQueryData(t, `{ cluster(id: "2") {
-		id
-		spec { source { kubeconfig { context } } }
-		status { source { kubeconfig { isPresent } } }
-	} }`)
-
-	cl, ok := data["cluster"].(map[string]any)
-	if !ok || cl["id"] != "2" {
-		t.Fatalf("want cluster 2, got: %v", data["cluster"])
-	}
-	spec := cl["spec"].(map[string]any)
-	if kcSrc := spec["source"].(map[string]any)["kubeconfig"].(map[string]any); kcSrc["context"] != "staging" {
-		t.Errorf("spec source: %v", spec)
-	}
-	if kc := cl["status"].(map[string]any)["source"].(map[string]any)["kubeconfig"].(map[string]any); kc["isPresent"] != false {
-		t.Errorf("kubeconfig: %v", kc)
-	}
-}
-
-// An untracked id resolves to null, not a GraphQL error.
-func TestClusterQueryNotFound(t *testing.T) {
-	data := clustersQueryData(t, `{ cluster(id: "999") { id } }`)
-	if data["cluster"] != nil {
-		t.Fatalf("want null cluster, got: %v", data["cluster"])
-	}
-}
-
-// clustersWatch is a delta watch: the snapshot arrives as one Added change per
+// clusterCollectionWatch is a collection watch: the snapshot arrives as one Added change per
 // cluster (not a single list frame), then the stream holds open (no completion)
 // until the subscriber goes away.
-func TestClustersWatchEmitsSnapshotAndStaysOpen(t *testing.T) {
+func TestClusterCollectionWatchEmitsSnapshotAndStaysOpen(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
 	resp := openSSESubscription(t, srv.URL, "",
-		"subscription { clustersWatch { type cluster { id spec { name } } } }")
+		"subscription { clusterCollectionWatch { type cluster { id spec { name } } } }")
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 
@@ -281,10 +226,8 @@ func TestClusterEnabledSetMutation(t *testing.T) {
 		t.Fatalf("mutation result: %s", raw)
 	}
 
-	raw = string(postGQL(t, srv.URL, `{"query":"{ cluster(id: \"1\") { spec { enabled } } }"}`))
-	if !strings.Contains(raw, `"enabled":false`) {
-		t.Fatalf("change not visible to reads: %s", raw)
-	}
+	spec := clusterSnapshot(t, srv.URL, `spec { enabled }`)["1"]["spec"].(map[string]any)
+	assert.Equal(t, false, spec["enabled"], "the change is visible to a new watch")
 }
 
 // clusterSyncEnabledSet writes through the beehive store and returns the
@@ -298,10 +241,8 @@ func TestClusterSyncEnabledSetMutation(t *testing.T) {
 		t.Fatalf("mutation result: %s", raw)
 	}
 
-	raw = string(postGQL(t, srv.URL, `{"query":"{ cluster(id: \"1\") { spec { syncEnabled } } }"}`))
-	if !strings.Contains(raw, `"syncEnabled":false`) {
-		t.Fatalf("change not visible to reads: %s", raw)
-	}
+	spec := clusterSnapshot(t, srv.URL, `spec { syncEnabled }`)["1"]["spec"].(map[string]any)
+	assert.Equal(t, false, spec["syncEnabled"], "the change is visible to a new watch")
 }
 
 // clusterMonitoringEnabledSet is the third toggle, stored and served like the
@@ -315,14 +256,27 @@ func TestClusterMonitoringEnabledSetMutation(t *testing.T) {
 		t.Fatalf("mutation result: %s", raw)
 	}
 
-	raw = string(postGQL(t, srv.URL, `{"query":"{ cluster(id: \"1\") { spec { monitoringEnabled } } }"}`))
-	if !strings.Contains(raw, `"monitoringEnabled":true`) {
-		t.Fatalf("change not visible to reads: %s", raw)
-	}
+	spec := clusterSnapshot(t, srv.URL, `spec { monitoringEnabled }`)["1"]["spec"].(map[string]any)
+	assert.Equal(t, true, spec["monitoringEnabled"], "the change is visible to a new watch")
 }
 
-// clusterDelete marks the cluster for deletion; the record is no longer
-// visible via the cluster query. An unknown id is a GraphQL error.
+// clusterDefaultSet makes the cluster the default and returns it as the default; the
+// change is visible to a new watch.
+func TestClusterDefaultSetMutation(t *testing.T) {
+	srv := newTestServer(t, clusterFixtures())
+
+	raw := string(postGQL(t, srv.URL,
+		`{"query":"mutation { clusterDefaultSet(id: \"1\", isDefault: true) { id spec { isDefault } } }"}`))
+	if !strings.Contains(raw, `"isDefault":true`) || strings.Contains(raw, `"errors"`) {
+		t.Fatalf("mutation result: %s", raw)
+	}
+
+	spec := clusterSnapshot(t, srv.URL, `spec { isDefault }`)["1"]["spec"].(map[string]any)
+	assert.Equal(t, true, spec["isDefault"], "the change is visible to a new watch")
+}
+
+// clusterDelete marks the cluster for deletion; the record leaves the cluster
+// collection watch. An unknown id is a GraphQL error.
 func TestClusterDeleteMutation(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
@@ -331,10 +285,7 @@ func TestClusterDeleteMutation(t *testing.T) {
 		t.Fatalf("delete result: %s", raw)
 	}
 
-	raw = string(postGQL(t, srv.URL, `{"query":"{ cluster(id: \"2\") { id } }"}`))
-	if !strings.Contains(raw, `"cluster":null`) {
-		t.Fatalf("deleted cluster still readable: %s", raw)
-	}
+	assert.NotContains(t, clusterSnapshot(t, srv.URL, ""), "2", "the deleted cluster is gone")
 
 	raw = string(postGQL(t, srv.URL, `{"query":"mutation { clusterDelete(id: \"999\") }"}`))
 	if !strings.Contains(raw, `"errors"`) {
@@ -375,31 +326,14 @@ func TestClusterConnectionRetryMutation(t *testing.T) {
 
 // The status condition lists and the cache object resolve without panicking
 // or erroring on bare fixtures: the cluster carries no conditions (empty arrays
-// on the wire, never null) and the cache — streamed via clusterCachesWatch —
+// on the wire, never null) and the cache — streamed via clusterCacheCollectionWatch —
 // has no on-disk files (exists=false, bytes=0, objectCount=0, kindCount=0).
 func TestClusterEphemeralFields(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
 	// The cluster's own conditions are an empty list (never null).
-	body, _ := json.Marshal(map[string]string{"query": `{ cluster(id: "1") { conditions { type status reason } } }`})
-	raw := postGQL(t, srv.URL, string(body))
-	var resp struct {
-		Data struct {
-			Cluster struct {
-				Conditions []any `json:"conditions"`
-			} `json:"cluster"`
-		} `json:"data"`
-		Errors []struct{ Message string } `json:"errors"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		t.Fatalf("decode %s: %v", raw, err)
-	}
-	if len(resp.Errors) > 0 {
-		t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-	}
-	if resp.Data.Cluster.Conditions == nil || len(resp.Data.Cluster.Conditions) != 0 {
-		t.Errorf("conditions should be an empty list, got: %v", resp.Data.Cluster.Conditions)
-	}
+	conds := clusterSnapshot(t, srv.URL, `conditions { type status reason }`)["1"]["conditions"]
+	assert.Equal(t, []any{}, conds, "conditions should be an empty list")
 
 	// The cache resolves its conditions on a bare fixture. It has no status block: the
 	// kind measures nothing itself.
@@ -431,47 +365,20 @@ func TestConditionsAndSyncStatusOnWire(t *testing.T) {
 
 	srv := newTestServer(t, fixtures)
 
-	// The cluster's own conditions ride the cluster query.
-	body, _ := json.Marshal(map[string]string{"query": `{ cluster(id: "1") {
-		conditions { type status reason message liveness transitionedAt updatedAt }
-	} }`})
-	raw := postGQL(t, srv.URL, string(body))
+	// The cluster's own conditions ride the cluster collection watch.
+	conds := clusterSnapshot(t, srv.URL,
+		`conditions { type status reason message liveness transitionedAt updatedAt }`)["1"]["conditions"].([]any)
+	require.Len(t, conds, 1)
+	c := conds[0].(map[string]any)
+	assert.Equal(t, "Connected", c["type"])
+	assert.Equal(t, "False", c["status"])
+	assert.Equal(t, "ProbeFailed", c["reason"])
+	assert.Equal(t, "connection refused", c["message"])
+	assert.Equal(t, true, c["liveness"])
+	assert.NotNil(t, c["transitionedAt"])
+	assert.NotNil(t, c["updatedAt"])
 
-	type wireCondition struct {
-		Type           string  `json:"type"`
-		Status         string  `json:"status"`
-		Reason         string  `json:"reason"`
-		Message        string  `json:"message"`
-		Liveness       bool    `json:"liveness"`
-		TransitionedAt *string `json:"transitionedAt"`
-		UpdatedAt      *string `json:"updatedAt"`
-	}
-	var resp struct {
-		Data struct {
-			Cluster struct {
-				Conditions []wireCondition `json:"conditions"`
-			} `json:"cluster"`
-		} `json:"data"`
-		Errors []struct{ Message string } `json:"errors"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		t.Fatalf("decode response %s: %v", raw, err)
-	}
-	if len(resp.Errors) > 0 {
-		t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-	}
-
-	conds := resp.Data.Cluster.Conditions
-	if len(conds) != 1 {
-		t.Fatalf("conditions: %+v", conds)
-	}
-	if conds[0].Type != "Connected" || conds[0].Status != "False" ||
-		conds[0].Reason != "ProbeFailed" || conds[0].Message != "connection refused" ||
-		!conds[0].Liveness || conds[0].TransitionedAt == nil || conds[0].UpdatedAt == nil {
-		t.Errorf("Connected condition on the wire: %+v", conds[0])
-	}
-
-	// The cache's coarse Synced condition rides clusterCachesWatch. Freshness does not:
+	// The cache's coarse Synced condition rides clusterCacheCollectionWatch. Freshness does not:
 	// the sync children report it, out of band from the object graph.
 	cache := firstCacheFrame(t, srv.URL)
 	syncConds, _ := cache["conditions"].([]any)
@@ -486,126 +393,39 @@ func TestConditionsAndSyncStatusOnWire(t *testing.T) {
 
 // --- ClusterCache ---
 
-// The plural root fields serve the same records as the nested ones, scoped by an
-// OPTIONAL parent id: omit it for the whole fleet, pass it for one parent. The fixture
-// gives each cluster one cache and each cache one sync record, so the two forms are
-// distinguishable by count.
-func TestPluralRootFieldsScopeOptionally(t *testing.T) {
-	fix := clusterFixtures()
-	srv := newTestServer(t, fix)
-	clusterID := string(fix[0].id)
-	cacheID := strconv.FormatInt(int64(fixtureCacheID(fix[0].id)), 10)
-
-	tests := []struct {
-		name      string
-		query     string
-		field     string
-		wantCount int
-	}{
-		{"caches unscoped", `{ clusterCaches { id } }`, "clusterCaches", len(fix)},
-		{"caches scoped", `{ clusterCaches(clusterID: "` + clusterID + `") { id } }`, "clusterCaches", 1},
-		{"syncs unscoped", `{ clusterCachedKinds { id } }`, "clusterCachedKinds", len(fix)},
-		{"syncs scoped", `{ clusterCachedKinds(cacheID: "` + cacheID + `") { id } }`, "clusterCachedKinds", 1},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			body, _ := json.Marshal(map[string]string{"query": tt.query})
-			raw := postGQL(t, srv.URL, string(body))
-
-			var resp struct {
-				Data   map[string][]map[string]any
-				Errors []struct{ Message string }
-			}
-			if err := json.Unmarshal(raw, &resp); err != nil {
-				t.Fatalf("decode %s: %v", raw, err)
-			}
-			if len(resp.Errors) > 0 {
-				t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-			}
-			if got := len(resp.Data[tt.field]); got != tt.wantCount {
-				t.Fatalf("want %d records, got %d: %s", tt.wantCount, got, raw)
-			}
-		})
-	}
-}
-
 // ClusterCache.syncs completes the navigable path Cluster → caches → syncs.
 func TestClusterCacheSyncsResolver(t *testing.T) {
 	fix := clusterFixtures()
 	srv := newTestServer(t, fix)
 	cacheID := fixtureCacheID(fix[0].id)
 
-	query := `{ clusterCache(id: "` + strconv.FormatInt(int64(cacheID), 10) + `") {
-		cachedKinds { id owner { id kind } spec { apiVersion resource } }
-	} }`
-	body, _ := json.Marshal(map[string]string{"query": query})
-	raw := postGQL(t, srv.URL, string(body))
-
-	var resp struct {
-		Data struct {
-			ClusterCache struct {
-				CachedKinds []map[string]any `json:"cachedKinds"`
-			} `json:"clusterCache"`
-		}
-		Errors []struct{ Message string }
+	got := cacheSnapshot(t, srv.URL, `cachedKinds { id owner { id kind } spec { apiVersion resource } }`)[strconv.FormatInt(int64(cacheID), 10)]["cachedKinds"].([]any)
+	require.Len(t, got, 1, "this cache's one record")
+	kind := got[0].(map[string]any)
+	if kind["id"] != strconv.FormatInt(int64(fixtureKindID(fix[0].id)), 10) {
+		t.Errorf("id: want the sync record's own id, got %v", kind["id"])
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		t.Fatalf("decode %s: %v", raw, err)
-	}
-	if len(resp.Errors) > 0 {
-		t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-	}
-	got := resp.Data.ClusterCache.CachedKinds
-	if len(got) != 1 {
-		t.Fatalf("want this cache's one record, got %d: %s", len(got), raw)
-	}
-	if got[0]["id"] != strconv.FormatInt(int64(fixtureKindID(fix[0].id)), 10) {
-		t.Errorf("id: want the sync record's own id, got %v", got[0]["id"])
-	}
-	if ownerOf(got[0])["id"] != strconv.FormatInt(int64(cacheID), 10) {
-		t.Errorf("owner: want the cache's id, got %v", ownerOf(got[0]))
+	if ownerOf(kind)["id"] != strconv.FormatInt(int64(cacheID), 10) {
+		t.Errorf("owner: want the cache's id, got %v", ownerOf(kind))
 	}
 }
 
-// Cluster.caches is the navigable path down the owner chain — the only way into a
-// cache by query without already holding its id. Asserted on the wire because a
-// resolver that isn't wired returns an empty list rather than failing.
+// Cluster.caches is the navigable path down the owner chain. Asserted on the wire
+// because a resolver that isn't wired returns an empty list rather than failing.
 func TestClusterCachesResolver(t *testing.T) {
 	fix := clusterFixtures()
 	srv := newTestServer(t, fix)
 	id := fix[0].id
 
-	query := `{ cluster(id: "` + string(id) + `") {
-		caches { id clusterID spec { serverUid } }
-	} }`
-	body, _ := json.Marshal(map[string]string{"query": query})
-	raw := postGQL(t, srv.URL, string(body))
-
-	var resp struct {
-		Data struct {
-			Cluster struct {
-				Caches []map[string]any `json:"caches"`
-			} `json:"cluster"`
-		}
-		Errors []struct{ Message string }
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		t.Fatalf("decode %s: %v", raw, err)
-	}
-	if len(resp.Errors) > 0 {
-		t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-	}
-	got := resp.Data.Cluster.Caches
-	if len(got) != 1 {
-		t.Fatalf("want this cluster's one cache, got %d: %s", len(got), raw)
-	}
+	got := clusterSnapshot(t, srv.URL, `caches { id clusterID spec { serverUid } }`)[string(id)]["caches"].([]any)
+	require.Len(t, got, 1, "this cluster's one cache")
+	cache := got[0].(map[string]any)
 	// Its own id, not its cluster's — the two differ in the fixture on purpose.
-	if got[0]["id"] != strconv.FormatInt(int64(fixtureCacheID(id)), 10) {
-		t.Errorf("id: want the cache's own id, got %v", got[0]["id"])
+	if cache["id"] != strconv.FormatInt(int64(fixtureCacheID(id)), 10) {
+		t.Errorf("id: want the cache's own id, got %v", cache["id"])
 	}
-	if got[0]["clusterID"] != string(id) {
-		t.Errorf("clusterID: want the parent's id, got %v", got[0]["clusterID"])
+	if cache["clusterID"] != string(id) {
+		t.Errorf("clusterID: want the parent's id, got %v", cache["clusterID"])
 	}
 }
 
@@ -614,23 +434,25 @@ func TestClusterCachesResolver(t *testing.T) {
 // records, e.g. SyncStopped), `ClusterCachedKind.events` one synced kind's (where
 // each worker report lands). One table because the wire mapping under test —
 // cluster.Event → the generic Event shape, enum included — is identical; only the record it
-// hangs off differs. Reaching either also exercises its root lookup, which is the only
-// way into these records by query.
+// hangs off differs.
 func TestCacheEventTimelineResolvers(t *testing.T) {
 	now := time.Now().UTC()
+	const events = `events(category: "sync") { id category type reason message count firstAt lastAt }`
 	tests := []struct {
 		name string
-		// field is the root lookup; lookupID derives the record's own id from its
-		// cluster's, since the two are deliberately different in the fixture.
-		field    string
+		// lookupID derives the record's own id from its cluster's, since the two are
+		// deliberately different in the fixture.
 		lookupID func(cluster.ClusterID) cluster.ObjectID
+		snapshot func(t *testing.T, srvURL string, id cluster.ClusterID) map[string]map[string]any
 		seed     func(*fakeClusterService, cluster.ClusterID, cluster.Event)
 		event    cluster.Event
 		wantEnum string
 	}{{
 		name:     "cache timeline",
-		field:    "clusterCache",
 		lookupID: func(id cluster.ClusterID) cluster.ObjectID { return cluster.ObjectID(fixtureCacheID(id)) },
+		snapshot: func(t *testing.T, srvURL string, _ cluster.ClusterID) map[string]map[string]any {
+			return cacheSnapshot(t, srvURL, events)
+		},
 		seed: func(f *fakeClusterService, id cluster.ClusterID, ev cluster.Event) {
 			f.cacheEvents = map[cluster.ClusterCacheID][]cluster.Event{fixtureCacheID(id): {ev}}
 		},
@@ -641,8 +463,13 @@ func TestCacheEventTimelineResolvers(t *testing.T) {
 		wantEnum: "Warning",
 	}, {
 		name:     "per-kind sync timeline",
-		field:    "clusterCachedKind",
 		lookupID: func(id cluster.ClusterID) cluster.ObjectID { return cluster.ObjectID(fixtureKindID(id)) },
+		snapshot: func(t *testing.T, srvURL string, id cluster.ClusterID) map[string]map[string]any {
+			cacheID := strconv.FormatInt(int64(fixtureCacheID(id)), 10)
+			return collectionSnapshot(t, srvURL,
+				`subscription { clusterCachedKindCollectionWatch(cacheID: "`+cacheID+`") { type kind { id `+events+` } } }`,
+				"clusterCachedKindCollectionWatch", "kind")
+		},
 		seed: func(f *fakeClusterService, id cluster.ClusterID, ev cluster.Event) {
 			f.syncEvents = map[cluster.ClusterCachedKindID][]cluster.Event{fixtureKindID(id): {ev}}
 		},
@@ -666,36 +493,17 @@ func TestCacheEventTimelineResolvers(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			query := `{ ` + tt.field + `(id: "` + strconv.FormatInt(int64(id), 10) + `") {
-				events(category: "sync") { id category type reason message count firstAt lastAt }
-			} }`
-			body, _ := json.Marshal(map[string]string{"query": query})
-			raw := postGQL(t, srv.URL, string(body))
-
-			var resp struct {
-				Data map[string]struct {
-					Events []map[string]any `json:"events"`
-				}
-				Errors []struct{ Message string }
+			got := tt.snapshot(t, srv.URL, fix[0].id)[strconv.FormatInt(int64(id), 10)]["events"].([]any)
+			require.Len(t, got, 1)
+			event := got[0].(map[string]any)
+			if event["type"] != tt.wantEnum {
+				t.Errorf("type: want %s enum, got %v", tt.wantEnum, event["type"])
 			}
-			if err := json.Unmarshal(raw, &resp); err != nil {
-				t.Fatalf("decode %s: %v", raw, err)
+			if event["reason"] != tt.event.Reason || event["category"] != "sync" {
+				t.Errorf("reason/category: %v", event)
 			}
-			if len(resp.Errors) > 0 {
-				t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-			}
-			got := resp.Data[tt.field].Events
-			if len(got) != 1 {
-				t.Fatalf("want 1 event, got %d: %s", len(got), raw)
-			}
-			if got[0]["type"] != tt.wantEnum {
-				t.Errorf("type: want %s enum, got %v", tt.wantEnum, got[0]["type"])
-			}
-			if got[0]["reason"] != tt.event.Reason || got[0]["category"] != "sync" {
-				t.Errorf("reason/category: %v", got[0])
-			}
-			if got[0]["count"] != float64(2) {
-				t.Errorf("count: want 2, got %v", got[0]["count"])
+			if event["count"] != float64(2) {
+				t.Errorf("count: want 2, got %v", event["count"])
 			}
 		})
 	}
@@ -751,27 +559,29 @@ func TestClusterCachedKindSyncEnabledSetMutation(t *testing.T) {
 	}
 }
 
-// TestClusterCachedKindsWatchIsCacheScoped pins the scoping on the wire: the stream is
+// TestClusterCachedKindCollectionWatchIsCacheScoped pins the scoping on the wire: the stream is
 // opened for one cache and must carry only that cache's kinds. The fixture gives each
 // cache one record, so a leak shows up as a second frame.
-func TestClusterCachedKindsWatchIsCacheScoped(t *testing.T) {
+func TestClusterCachedKindCollectionWatchIsCacheScoped(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
 	resp := openSSESubscription(t, srv.URL, "",
-		`subscription { clusterCachedKindsWatch(cacheID: "`+strconv.FormatInt(int64(fixtureCacheID("1")), 10)+`") { type kind { id owner { id kind } `+
+		`subscription { clusterCachedKindCollectionWatch(cacheID: "`+strconv.FormatInt(int64(fixtureCacheID("1")), 10)+`") { type kind { id owner { id kind } `+
 			`spec { apiVersion kind resource namespaced } conditions { type status reason } } } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 
+	// The failsafe until the bookmark; then a negative window, bounded on purpose, for a
+	// record of another cache arriving after it.
 	seen := 0
-	deadline := time.After(time.Second)
+	deadline := time.After(testutil.Timeout)
 	for {
 		var frame struct {
 			Data struct {
 				Watch struct {
 					Type string         `json:"type"`
 					Kind map[string]any `json:"kind"`
-				} `json:"clusterCachedKindsWatch"`
+				} `json:"clusterCachedKindCollectionWatch"`
 			} `json:"data"`
 		}
 		select {
@@ -791,7 +601,8 @@ func TestClusterCachedKindsWatchIsCacheScoped(t *testing.T) {
 			// Detect the snapshot boundary by type, never by a missing entity: an
 			// errored non-null field nulls its parent, so a null entity also rides
 			// ordinary frames.
-			if frame.Data.Watch.Type == string(cluster.DeltaFrameBookmark) {
+			if frame.Data.Watch.Type == string(cluster.CollectionWatchFrameBookmark) {
+				deadline = time.After(time.Second)
 				continue
 			}
 			seen++
@@ -812,26 +623,28 @@ func TestClusterCachedKindsWatchIsCacheScoped(t *testing.T) {
 	}
 }
 
-// TestDeltaWatchClosesSnapshotWithBookmark pins the boundary a consumer waits on before
+// TestCollectionWatchClosesSnapshotWithBookmark pins the boundary a consumer waits on before
 // rendering an empty state: exactly one Bookmark, after the Added frames, carrying no
 // entity. Without it a still-listing collection is indistinguishable from an empty one.
-func TestDeltaWatchClosesSnapshotWithBookmark(t *testing.T) {
+func TestCollectionWatchClosesSnapshotWithBookmark(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
 	resp := openSSESubscription(t, srv.URL, "",
-		`subscription { clusterCachesWatch { type cache { id } } }`)
+		`subscription { clusterCacheCollectionWatch { type cache { id } } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 
+	// The failsafe until the bookmark; then a negative window, bounded on purpose, for a second
+	// bookmark or a late Added.
 	added, bookmarks := 0, 0
-	deadline := time.After(time.Second)
+	deadline := time.After(testutil.Timeout)
 	for {
 		var frame struct {
 			Data struct {
 				Watch struct {
 					Type  string         `json:"type"`
 					Cache map[string]any `json:"cache"`
-				} `json:"clusterCachesWatch"`
+				} `json:"clusterCacheCollectionWatch"`
 			} `json:"data"`
 		}
 		select {
@@ -846,15 +659,16 @@ func TestDeltaWatchClosesSnapshotWithBookmark(t *testing.T) {
 				t.Fatalf("decode cache frame %s: %v", ev.data, err)
 			}
 			switch frame.Data.Watch.Type {
-			case string(cluster.DeltaFrameBookmark):
+			case string(cluster.CollectionWatchFrameBookmark):
 				bookmarks++
+				deadline = time.After(time.Second)
 				if frame.Data.Watch.Cache != nil {
 					t.Errorf("the bookmark carries no entity, got: %v", frame.Data.Watch.Cache)
 				}
 				if bookmarks == 1 && added != len(clusterFixtures()) {
 					t.Errorf("bookmark closed the snapshot after %d of %d records", added, len(clusterFixtures()))
 				}
-			case string(cluster.DeltaFrameAdded):
+			case string(cluster.CollectionWatchFrameAdded):
 				if bookmarks > 0 {
 					t.Error("an Added frame arrived after the snapshot closed")
 				}
@@ -869,13 +683,13 @@ func TestDeltaWatchClosesSnapshotWithBookmark(t *testing.T) {
 	}
 }
 
-// TestClusterCacheStatsWatchServesGauge pins that the cache summary is reachable as a
+// TestClusterCacheStatsStateWatchServesTheStats pins that the cache summary is reachable as a
 // stream — the only shape that keeps reporting once the cache record itself settles.
-func TestClusterCacheStatsWatchServesGauge(t *testing.T) {
+func TestClusterCacheStatsStateWatchServesTheStats(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
 	resp := openSSESubscription(t, srv.URL, "",
-		`subscription { clusterCacheStatsWatch(id: "1", cacheID: "`+strconv.FormatInt(int64(fixtureCacheID("1")), 10)+`") { exists bytes objectCount kindCount } }`)
+		`subscription { clusterCacheStatsStateWatch(id: "1", cacheID: "`+strconv.FormatInt(int64(fixtureCacheID("1")), 10)+`") { exists bytes objectCount kindCount } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 
@@ -883,7 +697,7 @@ func TestClusterCacheStatsWatchServesGauge(t *testing.T) {
 	for {
 		var frame struct {
 			Data struct {
-				Stats map[string]any `json:"clusterCacheStatsWatch"`
+				Stats map[string]any `json:"clusterCacheStatsStateWatch"`
 			} `json:"data"`
 		}
 		select {
@@ -922,11 +736,7 @@ func TestClusterCachedDataKindsResolverPassesTheNamespace(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	query := `{ clusterCache(id: "` + strconv.FormatInt(int64(fixtureCacheID(fix[0].id)), 10) + `") {
-		kinds(namespace: "prod") { kind }
-	} }`
-	body, _ := json.Marshal(map[string]string{"query": query})
-	postGQL(t, srv.URL, string(body))
+	cacheSnapshot(t, srv.URL, `kinds(namespace: "prod") { kind }`)
 
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
@@ -953,65 +763,24 @@ func TestClusterCachedDataKindsResolver(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	query := `{ clusterCache(id: "` + strconv.FormatInt(int64(fixtureCacheID(id)), 10) + `") {
-		kinds { apiVersion kind resource scope isCRD }
-	} }`
-	body, _ := json.Marshal(map[string]string{"query": query})
-	raw := postGQL(t, srv.URL, string(body))
-
-	var resp struct {
-		Data struct {
-			ClusterCache struct {
-				Kinds []map[string]any `json:"kinds"`
-			} `json:"clusterCache"`
-		}
-		Errors []struct{ Message string }
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		t.Fatalf("decode %s: %v", raw, err)
-	}
-	if len(resp.Errors) > 0 {
-		t.Fatalf("unexpected GraphQL errors: %+v", resp.Errors)
-	}
-	if len(resp.Data.ClusterCache.Kinds) != 2 {
-		t.Fatalf("want 2 kinds, got %d: %s", len(resp.Data.ClusterCache.Kinds), raw)
-	}
-	k := resp.Data.ClusterCache.Kinds[0]
+	kinds := cacheSnapshot(t, srv.URL, `kinds { apiVersion kind resource scope isCRD }`)[strconv.FormatInt(int64(fixtureCacheID(id)), 10)]["kinds"].([]any)
+	require.Len(t, kinds, 2)
+	k := kinds[0].(map[string]any)
 	if k["apiVersion"] != "apps/v1" || k["kind"] != "Deployment" || k["resource"] != "deployments" {
 		t.Errorf("first kind: %v", k)
 	}
 	if k["scope"] != "Namespaced" || k["isCRD"] != false {
 		t.Errorf("first kind scope/isCRD: %v", k)
 	}
-	if resp.Data.ClusterCache.Kinds[1]["isCRD"] != true {
-		t.Errorf("second kind should be a CRD: %v", resp.Data.ClusterCache.Kinds[1])
-	}
-
-	// An unknown id resolves the record to null rather than erroring, so the catalog
-	// is never reached — where the root field used to answer with an empty list.
-	q2 := `{ clusterCache(id: "99999") { kinds { kind } } }`
-	b2, _ := json.Marshal(map[string]string{"query": q2})
-	raw2 := postGQL(t, srv.URL, string(b2))
-	var resp2 struct {
-		Data struct {
-			ClusterCache *struct {
-				Kinds []map[string]any `json:"kinds"`
-			} `json:"clusterCache"`
-		}
-		Errors []struct{ Message string }
-	}
-	if err := json.Unmarshal(raw2, &resp2); err != nil {
-		t.Fatalf("decode %s: %v", raw2, err)
-	}
-	if len(resp2.Errors) > 0 || resp2.Data.ClusterCache != nil {
-		t.Fatalf("unknown cache should resolve to null, got %s", raw2)
+	if kinds[1].(map[string]any)["isCRD"] != true {
+		t.Errorf("second kind should be a CRD: %v", kinds[1])
 	}
 }
 
-// clusterCachedDataObjectsWatch wires the subscription resolver to the service: the fake with
+// clusterCachedDataObjectCollectionWatch wires the subscription resolver to the service: the fake with
 // no seeded objects opens an empty-until-ctx stream, so the SSE dial succeeds and the
 // stream stays open with no frames rather than erroring.
-func TestClusterCachedDataObjectsWatchOpensWithoutError(t *testing.T) {
+func TestClusterCachedDataObjectCollectionWatchOpensWithoutError(t *testing.T) {
 	fix := clusterFixtures()
 	svc := newFakeClusterService(fix)
 	id := fix[0].id
@@ -1021,7 +790,7 @@ func TestClusterCachedDataObjectsWatchOpensWithoutError(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	idStr := string(id)
-	q := `subscription { clusterCachedDataObjectsWatch(id: "` + idStr + `", cacheID: "` + idStr +
+	q := `subscription { clusterCachedDataObjectCollectionWatch(id: "` + idStr + `", cacheID: "` + idStr +
 		`", apiVersion: "apps/v1", resource: "deployments") { type object { uid name } } }`
 	resp := openSSESubscription(t, srv.URL, "", q)
 	defer resp.Body.Close()
@@ -1042,7 +811,7 @@ func TestClusterCachedDataObjectsWatchOpensWithoutError(t *testing.T) {
 // The resolver-gated `object` field carries the full native body as the JSON scalar,
 // marshaled verbatim through gqlgen — a consumer selecting it gets the object JSON back
 // as a nested value (not a string), with the identity fields alongside.
-func TestClusterCachedDataObjectsWatchServesNativeBody(t *testing.T) {
+func TestClusterCachedDataObjectCollectionWatchServesNativeBody(t *testing.T) {
 	fix := clusterFixtures()
 	svc := newFakeClusterService(fix)
 	id := fix[0].id
@@ -1058,7 +827,7 @@ func TestClusterCachedDataObjectsWatchServesNativeBody(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	idStr := string(id)
-	q := `subscription { clusterCachedDataObjectsWatch(id: "` + idStr + `", cacheID: "` + idStr +
+	q := `subscription { clusterCachedDataObjectCollectionWatch(id: "` + idStr + `", cacheID: "` + idStr +
 		`", apiVersion: "apps/v1", resource: "deployments") { type object { uid name rawJSON } } }`
 	resp := openSSESubscription(t, srv.URL, "", q)
 	defer resp.Body.Close()
@@ -1076,20 +845,20 @@ func TestClusterCachedDataObjectsWatchServesNativeBody(t *testing.T) {
 			}
 			var frame struct {
 				Data struct {
-					ClusterCachedDataObjectsWatch struct {
+					ClusterCachedDataObjectCollectionWatch struct {
 						Type   string `json:"type"`
 						Object struct {
 							UID     string         `json:"uid"`
 							Name    string         `json:"name"`
 							RawJSON map[string]any `json:"rawJSON"`
 						} `json:"object"`
-					} `json:"clusterCachedDataObjectsWatch"`
+					} `json:"clusterCachedDataObjectCollectionWatch"`
 				} `json:"data"`
 			}
 			if err := json.Unmarshal([]byte(ev.data), &frame); err != nil {
 				t.Fatalf("decode frame %s: %v", ev.data, err)
 			}
-			got := frame.Data.ClusterCachedDataObjectsWatch
+			got := frame.Data.ClusterCachedDataObjectCollectionWatch
 			if got.Object.UID != "d1" || got.Object.Name != "web" {
 				t.Fatalf("identity fields: got %+v", got.Object)
 			}
@@ -1109,7 +878,7 @@ func TestClusterCachedDataObjectsWatchServesNativeBody(t *testing.T) {
 
 // Each frame names the namespace its counts were taken in: the one subscribed with, and
 // "" for the whole cache when none is.
-func TestClusterCachedDataKindsWatchNamesItsNamespace(t *testing.T) {
+func TestClusterCachedDataKindCollectionWatchNamesItsNamespace(t *testing.T) {
 	svc := newFakeClusterService(clusterFixtures())
 	svc.kinds = map[cluster.ClusterID][]cluster.ClusterCachedDataKind{
 		"1": {{APIVersion: "v1", Kind: "Pod", Resource: "pods", Scope: "Namespaced"}},
@@ -1123,7 +892,7 @@ func TestClusterCachedDataKindsWatchNamesItsNamespace(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp := openSSESubscription(t, srv.URL, "",
-				`subscription { clusterCachedDataKindsWatch(id: "1", cacheID: "1"`+tc.arg+`) { namespace kind { kind } } }`)
+				`subscription { clusterCachedDataKindCollectionWatch(id: "1", cacheID: "1"`+tc.arg+`) { namespace kind { kind } } }`)
 			defer resp.Body.Close()
 
 			frame := testutil.Recv(t, sseEvents(t, resp), "the first frame")
@@ -1132,11 +901,11 @@ func TestClusterCachedDataKindsWatchNamesItsNamespace(t *testing.T) {
 	}
 }
 
-// clusterCachedDataKindsWatch streams the kind catalog as a delta watch: the resolver
-// adapts the service's ClusterCachedDataKindWatchFrame stream to the wire 1:1, so the snapshot
+// clusterCachedDataKindCollectionWatch streams the kind catalog as a collection watch: the resolver
+// adapts the service's ClusterCachedDataKindCollectionWatchFrame stream to the wire 1:1, so the snapshot
 // arrives as Added changes carrying the kind's fields (incl. the live count) and the
 // stream stays open for live updates.
-func TestClusterCachedDataKindsWatchEmitsSnapshotAndStaysOpen(t *testing.T) {
+func TestClusterCachedDataKindCollectionWatchEmitsSnapshotAndStaysOpen(t *testing.T) {
 	fix := clusterFixtures()
 	svc := newFakeClusterService(fix)
 	id := fix[0].id
@@ -1151,7 +920,7 @@ func TestClusterCachedDataKindsWatchEmitsSnapshotAndStaysOpen(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	q := `subscription { clusterCachedDataKindsWatch(id: "` + string(id) +
+	q := `subscription { clusterCachedDataKindCollectionWatch(id: "` + string(id) +
 		`", cacheID: "` + string(id) + `") { type kind { apiVersion kind resource count } } }`
 	resp := openSSESubscription(t, srv.URL, "", q)
 	defer resp.Body.Close()
@@ -1173,19 +942,19 @@ func TestClusterCachedDataKindsWatchEmitsSnapshotAndStaysOpen(t *testing.T) {
 			}
 			var frame struct {
 				Data struct {
-					ClusterCachedDataKindsWatch struct {
+					ClusterCachedDataKindCollectionWatch struct {
 						Type string `json:"type"`
 						Kind struct {
 							Kind  string `json:"kind"`
 							Count int    `json:"count"`
 						} `json:"kind"`
-					} `json:"clusterCachedDataKindsWatch"`
+					} `json:"clusterCachedDataKindCollectionWatch"`
 				} `json:"data"`
 			}
 			if err := json.Unmarshal([]byte(ev.data), &frame); err != nil {
 				t.Fatalf("decode frame %s: %v", ev.data, err)
 			}
-			seen[frame.Data.ClusterCachedDataKindsWatch.Kind.Kind] = frame.Data.ClusterCachedDataKindsWatch.Kind.Count
+			seen[frame.Data.ClusterCachedDataKindCollectionWatch.Kind.Kind] = frame.Data.ClusterCachedDataKindCollectionWatch.Kind.Count
 		case <-deadline:
 			t.Fatalf("timed out waiting for snapshot; saw %v", seen)
 		}
@@ -1228,18 +997,13 @@ func postGQL(t *testing.T, url, body string) []byte {
 // The fakes (memCredStore/fakeOAuthFlow/fakeLoopback) live in testutils_test.go;
 // the postGQL / SSE helpers are defined above + in server_test.go.
 
-// The authState query reflects a signed-out auth service (no stale identity).
-func TestAuthStateQuerySignedOut(t *testing.T) {
+// The auth state watch starts on a signed-out auth service with no stale identity.
+func TestAuthStateWatchSignedOut(t *testing.T) {
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Auth: newFakeAuth(oauth.Identity{})}))
 	defer srv.Close()
 
-	raw := string(postGQL(t, srv.URL, `{"query":"{ authState { authenticated identity { sub } } }"}`))
-	if !strings.Contains(raw, `"identity":null`) {
-		t.Fatalf("want signed-out auth state (null identity), got: %s", raw)
-	}
-	if !strings.Contains(raw, `"authenticated":false`) {
-		t.Fatalf("want authenticated false, got: %s", raw)
-	}
+	data := firstFrame(t, srv.URL, `subscription { authStateWatch { authenticated identity { sub } } }`)
+	assert.Equal(t, map[string]any{"authenticated": false, "identity": nil}, data["authStateWatch"])
 }
 
 // A connector that has not read the keyring yet is restoring, and says
@@ -1250,9 +1014,8 @@ func TestAuthStateWhileRestoring(t *testing.T) {
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Auth: svc}))
 	defer srv.Close()
 
-	data, errs := mutation(t, srv.URL, `query { authState { restoring authenticated identity { sub } } }`)
-	require.Empty(t, errs)
-	assert.Equal(t, map[string]any{"restoring": true, "authenticated": false, "identity": nil}, data["authState"])
+	data := firstFrame(t, srv.URL, `subscription { authStateWatch { restoring authenticated identity { sub } } }`)
+	assert.Equal(t, map[string]any{"restoring": true, "authenticated": false, "identity": nil}, data["authStateWatch"])
 	for _, op := range []string{`mutation { authLoginStart }`, `mutation { authLogout }`} {
 		_, errs := mutation(t, srv.URL, op)
 		require.Len(t, errs, 1, op)
@@ -1260,20 +1023,17 @@ func TestAuthStateWhileRestoring(t *testing.T) {
 	}
 }
 
-// The authState query reflects the current signed-in identity.
-func TestAuthStateQuerySignedIn(t *testing.T) {
+// The auth state watch starts on the current signed-in identity.
+func TestAuthStateWatchSignedIn(t *testing.T) {
 	svc := signedInFakeAuth(oauth.Identity{UserID: "u1", Email: "a@x.com", Name: "Ada"})
 
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Auth: svc}))
 	defer srv.Close()
 
-	raw := string(postGQL(t, srv.URL, `{"query":"{ authState { authenticated identity { sub email name } } }"}`))
-	if !strings.Contains(raw, `"identity":{"sub":"u1","email":"a@x.com","name":"Ada"}`) {
-		t.Fatalf("want signed-in identity, got: %s", raw)
-	}
-	if !strings.Contains(raw, `"authenticated":true`) {
-		t.Fatalf("want authenticated true, got: %s", raw)
-	}
+	data := firstFrame(t, srv.URL, `subscription { authStateWatch { authenticated identity { sub email name } } }`)
+	assert.Equal(t, map[string]any{
+		"authenticated": true, "identity": map[string]any{"sub": "u1", "email": "a@x.com", "name": "Ada"},
+	}, data["authStateWatch"])
 }
 
 // authStateWatch emits the current snapshot first, then a fresh snapshot on change.
@@ -1324,7 +1084,7 @@ func TestLoginMutationKicksOffFlow(t *testing.T) {
 	// The auth-state stream is latest-value (current-on-subscribe): the first State
 	// is the signed-out baseline, and the sign-in surfaces as a later Connected
 	// State. The loop skips the baseline and waits for sign-in.
-	states, cancel := svc.Subscribe()
+	states, cancel := svc.WatchState()
 	defer cancel()
 
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Auth: svc}))
@@ -1368,13 +1128,13 @@ func TestLoginMutationSurfacesSetupError(t *testing.T) {
 	}
 }
 
-// TestClusterCacheSyncStatusWatchServesEveryKind pins the one field on the wire that carries
+// TestClusterCacheSyncStateWatchServesEveryKind pins the one field on the wire that carries
 // a per-kind verdict: nothing else can say which of a cache's hundred kinds is failing.
-func TestClusterCacheSyncStatusWatchServesEveryKind(t *testing.T) {
+func TestClusterCacheSyncStateWatchServesEveryKind(t *testing.T) {
 	srv := newTestServer(t, clusterFixtures())
 
 	resp := openSSESubscription(t, srv.URL, "",
-		`subscription { clusterCacheSyncStatusWatch(id: "1", cacheID: "`+strconv.FormatInt(int64(fixtureCacheID("1")), 10)+`") { cacheID discovery { reason } kinds { apiVersion resource reason restarts objectCount } } }`)
+		`subscription { clusterCacheSyncStateWatch(id: "1", cacheID: "`+strconv.FormatInt(int64(fixtureCacheID("1")), 10)+`") { cacheID exists discovery { reason } kinds { apiVersion resource reason restarts objectCount } } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 
@@ -1384,9 +1144,10 @@ func TestClusterCacheSyncStatusWatchServesEveryKind(t *testing.T) {
 			Data struct {
 				Status struct {
 					CacheID   string           `json:"cacheID"`
+					Exists    bool             `json:"exists"`
 					Discovery map[string]any   `json:"discovery"`
 					Kinds     []map[string]any `json:"kinds"`
-				} `json:"clusterCacheSyncStatusWatch"`
+				} `json:"clusterCacheSyncStateWatch"`
 			} `json:"data"`
 		}
 		select {
@@ -1399,6 +1160,9 @@ func TestClusterCacheSyncStatusWatchServesEveryKind(t *testing.T) {
 			}
 			if err := json.Unmarshal([]byte(ev.data), &frame); err != nil {
 				t.Fatalf("decode sync status frame %s: %v", ev.data, err)
+			}
+			if !frame.Data.Status.Exists {
+				t.Error("a live cache's detail says it does not exist")
 			}
 			if got := frame.Data.Status.Discovery["reason"]; got != "Discovered" {
 				t.Errorf("discovery reason = %v, want Discovered", got)
@@ -1433,7 +1197,7 @@ func TestPrinterColumnsReachTheWire(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resp := openSSESubscription(t, srv.URL, "",
-		`subscription { clusterCachedDataKindsWatch(id: "1", cacheID: "1") { kind { printerColumns { name type jsonPath priority } } } }`)
+		`subscription { clusterCachedDataKindCollectionWatch(id: "1", cacheID: "1") { kind { printerColumns { name type jsonPath priority } } } }`)
 	defer resp.Body.Close()
 
 	frame := testutil.Recv(t, sseEvents(t, resp), "the first frame")
@@ -1444,7 +1208,7 @@ func TestPrinterColumnsReachTheWire(t *testing.T) {
 }
 
 // A timestamp the source object never carried serializes as null, not as 0001-01-01. The records
-// keep a value time.Time — the delta-watch diff compares frames with ==, so they must stay
+// keep a value time.Time — the collection watch diff compares frames with ==, so they must stay
 // comparable — and this is the wire's whole answer for "absent".
 func TestAnAbsentTimestampSerializesAsNull(t *testing.T) {
 	seen := time.Date(2026, 8, 30, 12, 0, 0, 0, time.UTC)
@@ -1456,7 +1220,7 @@ func TestAnAbsentTimestampSerializesAsNull(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	resp := openSSESubscription(t, srv.URL, "",
-		`subscription { clusterCachedDataEventsWatch(id: "1", cacheID: "1") { event { firstSeen lastSeen } } }`)
+		`subscription { clusterCachedDataEventCollectionWatch(id: "1", cacheID: "1") { event { firstSeen lastSeen } } }`)
 	defer resp.Body.Close()
 
 	frame := testutil.Recv(t, sseEvents(t, resp), "the first frame")
@@ -1478,6 +1242,7 @@ func TestClusterRefusalsCarryTheirCode(t *testing.T) {
 		{cluster.ErrNotFound, "KSTACK_RECORD_NOT_FOUND"},
 		{cluster.ErrDeclaredBySource, "KSTACK_CONFLICT"},
 		{cluster.ErrNotConnectable, "KSTACK_CONFLICT"},
+		{cluster.ErrCannotBeDefault, "KSTACK_VALIDATION_ERROR"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
@@ -1488,6 +1253,7 @@ func TestClusterRefusalsCarryTheirCode(t *testing.T) {
 			for _, q := range []string{
 				`mutation { clusterEnabledSet(id: "1", enabled: true) { id } }`,
 				`mutation { clusterSyncEnabledSet(id: "1", syncEnabled: true) { id } }`,
+				`mutation { clusterDefaultSet(id: "1", isDefault: true) { id } }`,
 				`mutation { clusterConnectionRetry(id: "1") }`,
 				`mutation { clusterDelete(id: "1") }`,
 			} {
@@ -1524,43 +1290,42 @@ func TestResolverErrorsReachTheCaller(t *testing.T) {
 	// Each case calls one resolver and reports only its error; the values are
 	// asserted by the tests above, on a service that works.
 	calls := map[string]func() error{
-		"Cluster.caches":                     func() error { _, err := r.Cluster().Caches(ctx, cl); return err },
-		"Cluster.events":                     func() error { _, err := r.Cluster().Events(ctx, cl, nil, nil); return err },
-		"ClusterCache.kinds":                 func() error { _, err := r.ClusterCache().Kinds(ctx, cache, ""); return err },
-		"ClusterCache.cachedKinds":           func() error { _, err := r.ClusterCache().CachedKinds(ctx, cache); return err },
-		"ClusterCache.events":                func() error { _, err := r.ClusterCache().Events(ctx, cache, nil, nil); return err },
-		"ClusterCachedKind.events":           func() error { _, err := r.ClusterCachedKind().Events(ctx, kind, nil, nil); return err },
-		"Query.cluster":                      func() error { _, err := r.Query().Cluster(ctx, id); return err },
-		"Query.clusters":                     func() error { _, err := r.Query().Clusters(ctx); return err },
-		"Query.clusterCache":                 func() error { _, err := r.Query().ClusterCache(ctx, objID); return err },
-		"Query.clusterCaches":                func() error { _, err := r.Query().ClusterCaches(ctx, nil); return err },
-		"Query.clusterCaches(scoped)":        func() error { _, err := r.Query().ClusterCaches(ctx, &id); return err },
-		"Query.clusterCachedKind":            func() error { _, err := r.Query().ClusterCachedKind(ctx, objID); return err },
-		"Query.clusterCachedKinds":           func() error { _, err := r.Query().ClusterCachedKinds(ctx, nil); return err },
-		"Query.clusterCachedKinds(scoped)":   func() error { _, err := r.Query().ClusterCachedKinds(ctx, &objID); return err },
-		"Mutation.clusterEnabledSet":         func() error { _, err := r.Mutation().ClusterEnabledSet(ctx, id, true); return err },
-		"Mutation.clusterSyncEnabledSet":     func() error { _, err := r.Mutation().ClusterSyncEnabledSet(ctx, id, true); return err },
-		"Mutation.clusterMonitoringSet":      func() error { _, err := r.Mutation().ClusterMonitoringEnabledSet(ctx, id, true); return err },
-		"Mutation.clusterConnectionRetry":    func() error { _, err := r.Mutation().ClusterConnectionRetry(ctx, id); return err },
-		"Mutation.clusterDelete":             func() error { _, err := r.Mutation().ClusterDelete(ctx, id); return err },
-		"Mutation.clusterCacheClear":         func() error { _, err := r.Mutation().ClusterCacheClear(ctx, objID); return err },
-		"Mutation.clusterCachedKindSyncSet":  func() error { _, err := r.Mutation().ClusterCachedKindSyncEnabledSet(ctx, objID, true); return err },
-		"Mutation.authLogout":                func() error { _, err := r.Mutation().AuthLogout(ctx); return err },
-		"Subscription.eventsWatch":           func() error { _, err := r.Subscription().EventsWatch(ctx, objID, nil); return err },
-		"Subscription.clustersWatch":         func() error { _, err := r.Subscription().ClustersWatch(ctx); return err },
-		"Subscription.clusterEventsWatch":    func() error { _, err := r.Subscription().ClusterEventsWatch(ctx, id, nil); return err },
-		"Subscription.clusterScheduleWatch":  func() error { _, err := r.Subscription().ClusterScheduleWatch(ctx, id); return err },
-		"Subscription.clusterDataRateWatch":  func() error { _, err := r.Subscription().ClusterDataRateWatch(ctx, id); return err },
-		"Subscription.clusterCachesWatch":    func() error { _, err := r.Subscription().ClusterCachesWatch(ctx); return err },
-		"Subscription.cacheHealthWatch":      func() error { _, err := r.Subscription().ClusterCacheHealthWatch(ctx); return err },
-		"Subscription.cachedKindsWatch":      func() error { _, err := r.Subscription().ClusterCachedKindsWatch(ctx, objID); return err },
-		"Subscription.cacheStatsWatch":       func() error { _, err := r.Subscription().ClusterCacheStatsWatch(ctx, id, objID); return err },
-		"Subscription.cacheSyncStatusWatch":  func() error { _, err := r.Subscription().ClusterCacheSyncStatusWatch(ctx, id, objID); return err },
-		"Subscription.cachedDataKindsWatch":  func() error { _, err := r.Subscription().ClusterCachedDataKindsWatch(ctx, id, objID, ""); return err },
-		"Subscription.cachedDataEventsWatch": func() error { _, err := r.Subscription().ClusterCachedDataEventsWatch(ctx, id, objID); return err },
+		"Cluster.caches":                           func() error { _, err := r.Cluster().Caches(ctx, cl); return err },
+		"Cluster.events":                           func() error { _, err := r.Cluster().Events(ctx, cl, nil, nil); return err },
+		"ClusterCache.kinds":                       func() error { _, err := r.ClusterCache().Kinds(ctx, cache, ""); return err },
+		"ClusterCache.cachedKinds":                 func() error { _, err := r.ClusterCache().CachedKinds(ctx, cache); return err },
+		"ClusterCache.events":                      func() error { _, err := r.ClusterCache().Events(ctx, cache, nil, nil); return err },
+		"ClusterCachedKind.events":                 func() error { _, err := r.ClusterCachedKind().Events(ctx, kind, nil, nil); return err },
+		"Mutation.clusterEnabledSet":               func() error { _, err := r.Mutation().ClusterEnabledSet(ctx, id, true); return err },
+		"Mutation.clusterSyncEnabledSet":           func() error { _, err := r.Mutation().ClusterSyncEnabledSet(ctx, id, true); return err },
+		"Mutation.clusterMonitoringSet":            func() error { _, err := r.Mutation().ClusterMonitoringEnabledSet(ctx, id, true); return err },
+		"Mutation.clusterDefaultSet":               func() error { _, err := r.Mutation().ClusterDefaultSet(ctx, id, true); return err },
+		"Mutation.clusterConnectionRetry":          func() error { _, err := r.Mutation().ClusterConnectionRetry(ctx, id); return err },
+		"Mutation.clusterDelete":                   func() error { _, err := r.Mutation().ClusterDelete(ctx, id); return err },
+		"Mutation.clusterCacheClear":               func() error { _, err := r.Mutation().ClusterCacheClear(ctx, objID); return err },
+		"Mutation.clusterCachedKindSyncSet":        func() error { _, err := r.Mutation().ClusterCachedKindSyncEnabledSet(ctx, objID, true); return err },
+		"Mutation.authLogout":                      func() error { _, err := r.Mutation().AuthLogout(ctx); return err },
+		"Subscription.objectEventFeed":             func() error { _, err := r.Subscription().ObjectEventFeed(ctx, objID, nil); return err },
+		"Subscription.clusterCollectionWatch":      func() error { _, err := r.Subscription().ClusterCollectionWatch(ctx); return err },
+		"Subscription.clusterEventFeed":            func() error { _, err := r.Subscription().ClusterEventFeed(ctx, id, nil); return err },
+		"Subscription.clusterScheduleStateWatch":   func() error { _, err := r.Subscription().ClusterScheduleStateWatch(ctx, id); return err },
+		"Subscription.clusterDataRateSampleFeed":   func() error { _, err := r.Subscription().ClusterDataRateSampleFeed(ctx, id); return err },
+		"Subscription.clusterCacheCollectionWatch": func() error { _, err := r.Subscription().ClusterCacheCollectionWatch(ctx); return err },
+		"Subscription.cacheHealthWatch":            func() error { _, err := r.Subscription().ClusterCacheHealthKeyedStateWatch(ctx); return err },
+		"Subscription.cachedKindsWatch":            func() error { _, err := r.Subscription().ClusterCachedKindCollectionWatch(ctx, objID); return err },
+		"Subscription.cacheStatsWatch":             func() error { _, err := r.Subscription().ClusterCacheStatsStateWatch(ctx, id, objID); return err },
+		"Subscription.cacheSyncStatusWatch":        func() error { _, err := r.Subscription().ClusterCacheSyncStateWatch(ctx, id, objID); return err },
+		"Subscription.cachedDataKindsWatch": func() error {
+			_, err := r.Subscription().ClusterCachedDataKindCollectionWatch(ctx, id, objID, "")
+			return err
+		},
+		"Subscription.cachedDataEventsWatch": func() error {
+			_, err := r.Subscription().ClusterCachedDataEventCollectionWatch(ctx, id, objID)
+			return err
+		},
 
 		"Subscription.cachedDataObjectsWatch": func() error {
-			_, err := r.Subscription().ClusterCachedDataObjectsWatch(ctx, id, objID, "apps/v1", "deployments")
+			_, err := r.Subscription().ClusterCachedDataObjectCollectionWatch(ctx, id, objID, "apps/v1", "deployments")
 			return err
 		},
 	}
@@ -1613,41 +1378,41 @@ func TestClusterPrincipalPermissionsIsNotImplemented(t *testing.T) {
 }
 
 // The three watches with no wire test of their own open against a working
-// service and carry their first value: eventsWatch's snapshot boundary, the
-// schedule gauge's current value, and one cache's health verdict. Each also
-// exercises the stream adapter behind it — watchStream for the frame types,
-// ptrStream for the bare gauge.
-func TestGaugeAndTimelineSubscriptionsCarryTheirFirstValue(t *testing.T) {
+// service and carry their first value: objectEventFeed's snapshot boundary, the
+// schedule state watch's current value, and one cache's health verdict. Each also
+// exercises the stream adapter behind it — subscriptionStream for the frame types,
+// ptrSubscription for the bare state watch.
+func TestStateWatchesAndEventFeedsCarryTheirFirstValue(t *testing.T) {
 	ctx := t.Context()
 	r := &graph.Resolver{ClusterSvc: newFakeClusterService(clusterFixtures())}
 
-	events, err := r.Subscription().EventsWatch(ctx, 1, nil)
+	events, err := r.Subscription().ObjectEventFeed(ctx, 1, nil)
 	if err != nil {
-		t.Fatalf("eventsWatch: %v", err)
+		t.Fatalf("objectEventFeed: %v", err)
 	}
 	// The fixture logs no events, so the Bookmark alone closes the snapshot.
-	if frame := testutil.Recv(t, events, "eventsWatch frame"); frame.Type != cluster.EventFrameBookmark {
+	if frame := testutil.Recv(t, events, "objectEventFeed frame"); frame.Type != cluster.EventFeedFrameBookmark {
 		t.Errorf("first frame = %v, want Bookmark", frame.Type)
 	}
-	clusterEvents, err := r.Subscription().ClusterEventsWatch(ctx, "1", nil)
+	clusterEvents, err := r.Subscription().ClusterEventFeed(ctx, "1", nil)
 	if err != nil {
-		t.Fatalf("clusterEventsWatch: %v", err)
+		t.Fatalf("clusterEventFeed: %v", err)
 	}
-	if frame := testutil.Recv(t, clusterEvents, "clusterEventsWatch frame"); frame.Type != cluster.EventFrameBookmark {
+	if frame := testutil.Recv(t, clusterEvents, "clusterEventFeed frame"); frame.Type != cluster.EventFeedFrameBookmark {
 		t.Errorf("first frame = %v, want Bookmark", frame.Type)
 	}
 
-	schedule, err := r.Subscription().ClusterScheduleWatch(ctx, "1")
+	schedule, err := r.Subscription().ClusterScheduleStateWatch(ctx, "1")
 	if err != nil {
-		t.Fatalf("clusterScheduleWatch: %v", err)
+		t.Fatalf("clusterScheduleStateWatch: %v", err)
 	}
-	if s := testutil.Recv(t, schedule, "schedule gauge"); !s.Probing {
+	if s := testutil.Recv(t, schedule, "schedule state watch"); !s.Probing {
 		t.Errorf("schedule = %+v, want the probing value the fake publishes", s)
 	}
 
-	health, err := r.Subscription().ClusterCacheHealthWatch(ctx)
+	health, err := r.Subscription().ClusterCacheHealthKeyedStateWatch(ctx)
 	if err != nil {
-		t.Fatalf("clusterCacheHealthWatch: %v", err)
+		t.Fatalf("clusterCacheHealthKeyedStateWatch: %v", err)
 	}
 	if v := testutil.Recv(t, health, "cache health verdict"); v.CacheID == 0 {
 		t.Errorf("verdict = %+v, want one keyed to a cache", v)
@@ -1655,10 +1420,10 @@ func TestGaugeAndTimelineSubscriptionsCarryTheirFirstValue(t *testing.T) {
 }
 
 // The frame reaches the wire as the service sent it, interval and window included.
-func TestClusterDataRateWatchMapsTheFrame(t *testing.T) {
+func TestClusterDataRateSampleFeedMapsTheFrame(t *testing.T) {
 	r := &graph.Resolver{ClusterSvc: newFakeClusterService(clusterFixtures())}
 
-	frames, err := r.Subscription().ClusterDataRateWatch(t.Context(), "1")
+	frames, err := r.Subscription().ClusterDataRateSampleFeed(t.Context(), "1")
 	require.NoError(t, err)
 
 	assert.Equal(t, fakeDataRateFrame, *testutil.Recv(t, frames, "the window"))
@@ -1689,10 +1454,10 @@ func newChatServer(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// newSandboxedChatServer is newChatServer on a machine whose sandbox is status.
-func newSandboxedChatServer(t *testing.T, status sandbox.Status) *httptest.Server {
+// newSandboxedChatServer is newChatServer on a machine whose sandbox is state.
+func newSandboxedChatServer(t *testing.T, state sandbox.State) *httptest.Server {
 	t.Helper()
-	srv, _, _ := newChatServerWith(t, status)
+	srv, _, _ := newChatServerWith(t, state)
 	return srv
 }
 
@@ -1700,17 +1465,17 @@ func newSandboxedChatServer(t *testing.T, status sandbox.Status) *httptest.Serve
 // the store by closing it, and the fake, for one that stages a reply.
 func newChatServerOver(t *testing.T) (*httptest.Server, *appdb.DB, *llm.Fake) {
 	t.Helper()
-	return newChatServerWith(t, sandbox.Status{})
+	return newChatServerWith(t, sandbox.State{})
 }
 
-// newChatServerWith is newChatServerOver on a machine whose sandbox is status.
-func newChatServerWith(t *testing.T, status sandbox.Status) (*httptest.Server, *appdb.DB, *llm.Fake) {
+// newChatServerWith is newChatServerOver on a machine whose sandbox is state.
+func newChatServerWith(t *testing.T, state sandbox.State) (*httptest.Server, *appdb.DB, *llm.Fake) {
 	t.Helper()
-	return newChatServerOn(t, status, testSettings(t))
+	return newChatServerOn(t, state, testSettings(t))
 }
 
 // newChatServerOn is newChatServerWith over the settings store svc.
-func newChatServerOn(t *testing.T, status sandbox.Status, svc *settings.Service) (*httptest.Server, *appdb.DB, *llm.Fake) {
+func newChatServerOn(t *testing.T, state sandbox.State, svc *settings.Service) (*httptest.Server, *appdb.DB, *llm.Fake) {
 	t.Helper()
 	db := appdbtest.Open(t)
 	_, err := db.Write.Exec(`INSERT INTO clusters (id, source, source_key, created_at, updated_at) VALUES ('1', 'kubeconfig', 'ctx', 0, 0)`)
@@ -1722,7 +1487,7 @@ func newChatServerOn(t *testing.T, status sandbox.Status, svc *settings.Service)
 	// answering one fixed view; the rest is read alone, so no call runs while stored
 	// calls still show.
 	box := tools.NewBox([]tools.Tool{agent.New(), anthropicwebsearch.New(time.Now), openedView{logsview.New(nil)}}, bash.Reader{}, &read.Tool{}, &write.Tool{}, &edit.Tool{}, &webfetch.Tool{}, taskstop.New(), memorytool.New(nil), kubequery.New(nil), logsread.New(nil, nil), logswatch.New(nil, nil))
-	chatSvc, err := chat.New(db, filepath.Join(t.TempDir(), "chats"), filepath.Join(t.TempDir(), "monitor"), llmSvc, clustercard.New(newFakeClusterService(nil)), nil, box, cat, status, svc, nil)
+	chatSvc, err := chat.New(db, filepath.Join(t.TempDir(), "chats"), filepath.Join(t.TempDir(), "monitor"), llmSvc, clustercard.New(newFakeClusterService(nil)), nil, box, cat, state, svc, nil)
 	require.NoError(t, err)
 	stop, err := chatSvc.Start(t.Context())
 	require.NoError(t, err)
@@ -1732,7 +1497,7 @@ func newChatServerOn(t *testing.T, status sandbox.Status, svc *settings.Service)
 	})
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
 		ClusterSvc: newFakeClusterService(nil), ChatSvc: chatSvc, LLMSvc: llmSvc, Auth: newFakeAuth(oauth.Identity{}),
-		SandboxStatus: status, Settings: svc,
+		SandboxState: state, Settings: svc,
 	}))
 	t.Cleanup(srv.Close)
 	return srv, db, fake
@@ -1873,7 +1638,7 @@ func TestChatDeleteTakesTheChatOffTheList(t *testing.T) {
 	assert.Equal(t, map[string]any{"chatDelete": true}, mutate(t, srv, `mutation { chatDelete(id: "`+chatID+`") }`))
 	assert.Equal(t, map[string]any{"chatDelete": true}, mutate(t, srv, `mutation { chatDelete(id: "`+chatID+`") }`))
 
-	resp, events := chatFrames(t, srv, `subscription { chatsWatch { type chat { id } } }`)
+	resp, events := chatFrames(t, srv, `subscription { chatCollectionWatch { type chat { id } } }`)
 	defer resp.Body.Close()
 	assert.Equal(t, "Bookmark", firstChatFrameType(t, events), "the snapshot is empty")
 }
@@ -1906,7 +1671,7 @@ func TestChatSendWithNoChatCreatesOne(t *testing.T) {
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
 
-	resp, events := chatFrames(t, srv, `subscription { chatsWatch { type chat { id mode clusterID } } }`)
+	resp, events := chatFrames(t, srv, `subscription { chatCollectionWatch { type chat { id mode clusterID } } }`)
 	defer resp.Body.Close()
 
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool { return f["type"] == "Added" })
@@ -1916,13 +1681,13 @@ func TestChatSendWithNoChatCreatesOne(t *testing.T) {
 // The list watch opens with the chats there are, each an Added, closed by the
 // Bookmark that says the snapshot is whole. The Bookmark carries no chat: the
 // webview detects it by type and drops a change with no entity.
-func TestChatsWatchClosesItsSnapshotWithABookmark(t *testing.T) {
+func TestChatCollectionWatchClosesItsSnapshotWithABookmark(t *testing.T) {
 	srv := newChatServer(t)
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "how many pods?") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
 
-	resp, events := chatFrames(t, srv, `subscription { chatsWatch { type chat { id title mode clusterID } } }`)
+	resp, events := chatFrames(t, srv, `subscription { chatCollectionWatch { type chat { id title mode clusterID } } }`)
 	defer resp.Body.Close()
 
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool { return f["type"] == "Added" })
@@ -1935,7 +1700,7 @@ func TestChatsWatchClosesItsSnapshotWithABookmark(t *testing.T) {
 
 // The transcript watch carries the question and the answer, and finishedAt is null
 // while the answer is still streaming and a time once its run has finished.
-func TestChatMessagesWatchCarriesTheAnswerToCompletion(t *testing.T) {
+func TestChatMessageCollectionWatchCarriesTheAnswerToCompletion(t *testing.T) {
 	srv := newChatServer(t)
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID finishedAt } }`)
@@ -1943,7 +1708,7 @@ func TestChatMessagesWatchCarriesTheAnswerToCompletion(t *testing.T) {
 	assert.Nil(t, answer["finishedAt"], "a streaming answer has not finished")
 
 	resp, events := chatFrames(t, srv,
-		`subscription { chatMessagesWatch(chatID: "`+answer["chatID"].(string)+`") { type message { seq status finishedAt } } }`)
+		`subscription { chatMessageCollectionWatch(chatID: "`+answer["chatID"].(string)+`") { type message { seq status finishedAt } } }`)
 	defer resp.Body.Close()
 
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool {
@@ -1955,7 +1720,7 @@ func TestChatMessagesWatchCarriesTheAnswerToCompletion(t *testing.T) {
 
 // A transcript watch serves its own chat's rows alone: the snapshot is the question,
 // the answer as far as it has streamed, and the Bookmark; then the answer's changes.
-func TestChatMessagesWatchIsScopedAndStreamsChanges(t *testing.T) {
+func TestChatMessageCollectionWatchIsScopedAndStreamsChanges(t *testing.T) {
 	srv, _, fake := newChatServerOver(t)
 	mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "first") { chatID } }`)
@@ -1967,7 +1732,7 @@ func TestChatMessagesWatchIsScopedAndStreamsChanges(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "second") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
-	query := `subscription { chatMessagesWatch(chatID: "` + chatID + `") { type message { chatID seq role status thinking } } }`
+	query := `subscription { chatMessageCollectionWatch(chatID: "` + chatID + `") { type message { chatID seq role status thinking } } }`
 
 	// Send returns before the turn streams; once the thought is in, the turn is
 	// parked at the gate and the next snapshot is fixed.
@@ -2007,7 +1772,7 @@ func TestAQuestionNamesNoProvider(t *testing.T) {
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
 	resp, events := chatFrames(t, srv,
-		`subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") { message { role provider { id } effort } } }`)
+		`subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") { message { role provider { id } effort } } }`)
 	defer resp.Body.Close()
 
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool {
@@ -2026,7 +1791,7 @@ func TestAQuestionCarriesTheClusterCardFirst(t *testing.T) {
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
 	resp, events := chatFrames(t, srv,
-		`subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") { message { role content } } }`)
+		`subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") { message { role content } } }`)
 	defer resp.Body.Close()
 
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool {
@@ -2050,7 +1815,7 @@ func TestAMessageOutlivesItsProvidersRow(t *testing.T) {
 	require.NoError(t, err)
 
 	resp, events := chatFrames(t, srv,
-		`subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") { message { role status provider { id label llmDialect } } } }`)
+		`subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") { message { role status provider { id label llmDialect } } } }`)
 	defer resp.Body.Close()
 
 	// The settled row, not the live one: while the turn runs the watch serves the
@@ -2145,18 +1910,32 @@ func TestChatMutationRefusalsCarryTheirCode(t *testing.T) {
 	}
 }
 
-// The chat's reads map their refusals through the same table: the grants query, and
+// A rule an answer would write that Kstack cannot apply is a validation error
+// saying why, so the request names it rather than a lost decision.
+func TestApprovalDecideCarriesARuleRefusal(t *testing.T) {
+	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
+		ChatSvc: refusingChat{err: fmt.Errorf("write the rule: %w", settings.RuleRefusal("allows a destructive write, which always asks"))},
+	}))
+	defer srv.Close()
+
+	message, code := refusalOf(t, srv, `mutation { approvalDecide(id: "`+appdb.NewID()+`", decision: Always) }`)
+
+	assert.Equal(t, "KSTACK_VALIDATION_ERROR", code)
+	assert.Equal(t, "allows a destructive write, which always asks", message)
+}
+
+// The chat's reads map their refusals through the same table: the rules query, and
 // both watches at the subscribe.
 func TestChatReadRefusalsCarryTheirCode(t *testing.T) {
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ChatSvc: refusingChat{err: chat.ErrChatGone}}))
 	defer srv.Close()
 
-	_, code := refusalOf(t, srv, `{ chatGrants(chatID: "`+appdb.NewID()+`") { id } }`)
+	_, code := refusalOf(t, srv, `{ chatPermissionRulesGet(chatID: "`+appdb.NewID()+`") { id } }`)
 	assert.Equal(t, "KSTACK_RECORD_NOT_FOUND", code)
 
 	for _, query := range []string{
-		`subscription { chatsWatch { type } }`,
-		`subscription { chatMessagesWatch(chatID: "` + appdb.NewID() + `") { type } }`,
+		`subscription { chatCollectionWatch { type } }`,
+		`subscription { chatMessageCollectionWatch(chatID: "` + appdb.NewID() + `") { type } }`,
 	} {
 		resp, events := chatFrames(t, srv, query)
 		assert.Contains(t, testutil.Recv(t, events, "the refusal").data, `"code":"KSTACK_RECORD_NOT_FOUND"`, query)
@@ -2196,51 +1975,37 @@ func TestAFailedChatStoreCarriesNoCode(t *testing.T) {
 	assert.NotContains(t, string(raw), `"code":"KSTACK_`)
 }
 
-// Both chat watches go through watchStream, so a read that fails ends the
-// subscription with the reason under the watchFailed extension rather than leaving the
+// Both chat watches go through subscriptionStream, so a read that fails ends the
+// subscription with the reason under the subscriptionFailed extension rather than leaving the
 // client on a stream that has stopped.
-func TestAChatWatchOverAFailedStoreEndsWithItsReason(t *testing.T) {
+func TestAChatCollectionWatchOverAFailedStoreEndsWithItsReason(t *testing.T) {
 	srv, db, _ := newChatServerOver(t)
 	require.NoError(t, db.Close())
 
 	for _, tc := range []struct{ query, read string }{
-		{`subscription { chatsWatch { type } }`, "list chats"},
-		{`subscription { chatMessagesWatch(chatID: "` + appdb.NewID() + `") { type } }`, "list messages"},
+		{`subscription { chatCollectionWatch { type } }`, "list chats"},
+		{`subscription { chatMessageCollectionWatch(chatID: "` + appdb.NewID() + `") { type } }`, "list messages"},
 	} {
 		resp, events := chatFrames(t, srv, tc.query)
 		ev := testutil.Recv(t, events, "the failure frame")
-		assert.Contains(t, ev.data, `"watchFailed":true`)
+		assert.Contains(t, ev.data, `"subscriptionFailed":true`)
 		assert.Contains(t, ev.data, tc.read)
 		resp.Body.Close()
 	}
 }
 
-// The models query is every provider's catalog under its provider, dialect included.
-func TestTheModelsQueryListsEveryProvidersCatalog(t *testing.T) {
+// The models state watch is every provider's catalog under its provider, dialect included.
+func TestTheModelsStateWatchListsEveryProvidersCatalog(t *testing.T) {
 	srv := newChatServer(t)
 
-	raw := postGQL(t, srv.URL, `{"query":"{ models { provider { id label llmDialect } id label efforts defaultEffort } }"}`)
+	data := firstFrame(t, srv.URL, `subscription { modelsStateWatch { provider { id label llmDialect } id label efforts defaultEffort } }`)
 
-	assert.JSONEq(t, `{"data":{"models":[{
+	got, _ := json.Marshal(data)
+	assert.JSONEq(t, `{"modelsStateWatch":[{
 		"provider":{"id":"fake","label":"Fake","llmDialect":"Fake"},
 		"id":"fake","label":"Fake model","efforts":["low","high"],"defaultEffort":"low"},{
 		"provider":{"id":"fake","label":"Fake","llmDialect":"Fake"},
-		"id":"fake-no-tools","label":"Fake model (no tools)","efforts":[],"defaultEffort":""}]}}`, string(raw))
-}
-
-// settingsRefused answers what the settings file's Open left out.
-func TestSettingsRefusedIsWhatOpenLeftOut(t *testing.T) {
-	refuse := func(*settings.Settings) []settings.Refusal {
-		return []settings.Refusal{{Field: "permissions.rules", Value: "Bash(rm *)", Reason: "is not a rule"}}
-	}
-	cfg, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"), settings.WithChecks(refuse))
-	require.NoError(t, err)
-	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Settings: settings.NewService(cfg, nil, nil, "")}))
-	t.Cleanup(srv.Close)
-
-	raw := postGQL(t, srv.URL, `{"query":"{ settingsRefused { field value reason } }"}`)
-
-	assert.JSONEq(t, `{"data":{"settingsRefused":[{"field":"permissions.rules","value":"Bash(rm *)","reason":"is not a rule"}]}}`, string(raw))
+		"id":"fake-no-tools","label":"Fake model (no tools)","efforts":[],"defaultEffort":""}]}`, string(got))
 }
 
 // approvalDecide reaches the service, and a decision nothing waits on answers false
@@ -2254,26 +2019,6 @@ func TestApprovalDecideReachesTheService(t *testing.T) {
 	}
 }
 
-// heldChat answers every decision as the service does while the settings hold
-// rules Kstack cannot read.
-type heldChat struct{ chat.Service }
-
-func (heldChat) Approve(context.Context, chat.ApprovalID, chat.ApprovalDecision) (bool, error) {
-	return false, fmt.Errorf("write the rule: %w", settings.ErrHeld)
-}
-
-// Always while the settings hold rules Kstack cannot read is a validation
-// error naming the file.
-func TestApprovalDecideMapsHeldToValidation(t *testing.T) {
-	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ChatSvc: heldChat{}}))
-	defer srv.Close()
-
-	message, code := refusalOf(t, srv, `mutation { approvalDecide(id: "`+appdb.NewID()+`", decision: Always) }`)
-
-	assert.Equal(t, "KSTACK_VALIDATION_ERROR", code)
-	assert.Contains(t, message, "settings.json")
-}
-
 // An answer carries its turn's tool calls off their rows: a call of a tool the turn
 // was not offered is listed, not run, with the refusal the model read and what it
 // asked for.
@@ -2285,7 +2030,7 @@ func TestAMessageCarriesItsToolCalls(t *testing.T) {
 	answer := sent["chatSend"].(map[string]any)
 	assert.Equal(t, []any{}, answer["toolCalls"], "a new answer has none")
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+answer["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+answer["chatID"].(string)+`") {
 		message { seq status toolCalls { toolUseID name arguments status
 			action { description command { text cwd background env } } approval { id } output isError } } } }`)
 	defer resp.Body.Close()
@@ -2314,7 +2059,7 @@ func TestToolCallCarriesItsSandboxActions(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
-	query := `subscription { chatMessagesWatch(chatID: "` + chatID + `") {
+	query := `subscription { chatMessageCollectionWatch(chatID: "` + chatID + `") {
 		message { seq status toolCalls { sandboxActions { approval { id status } action { target } request {
 			... on ClusterWrite { method path subresource contentType body dryRun }
 			... on CloudRequest { host method path contentType body unshown details { label value } } } } } } } }`
@@ -2338,17 +2083,17 @@ func TestToolCallCarriesItsSandboxActions(t *testing.T) {
 	require.NoError(t, err)
 	ids := []string{appdb.NewID(), appdb.NewID(), appdb.NewID(), appdb.NewID()}
 	for i, row := range []struct{ status, request string }{
-		{"approved", `{"write":{"method":"DELETE","path":"/api/v1/namespaces/web/pods/a","subresource":"","contentType":"","body":"","dryRun":false}}`},
-		{"abandoned", `{"write":{"method":"PATCH","path":"/apis/apps/v1/namespaces/web/deployments/b?dryRun=All","subresource":"","contentType":"application/merge-patch+json","body":"{}","dryRun":true}}`},
-		{"pending", `{"action":{"target":"aws","class":4},"cloud":{"host":"ec2.amazonaws.com","method":"POST","path":"/","contentType":"text/plain","body":"Action=X","details":[{"label":"Region","value":"eu-west-1"}]}}`},
-		{"pending", `{"write":{"method":"POST","path":"/api/v1/namespaces/web/pods/c/eviction","subresource":"eviction","contentType":"application/json","body":"{\"kind\":\"Eviction\"}","dryRun":false}}`},
+		{"approved", `{"action":{"target":"kubernetes"},"write":{"method":"DELETE","path":"/api/v1/namespaces/web/pods/a","subresource":"","contentType":"","body":"","dryRun":false}}`},
+		{"abandoned", `{"action":{"target":"kubernetes"},"write":{"method":"PATCH","path":"/apis/apps/v1/namespaces/web/deployments/b?dryRun=All","subresource":"","contentType":"application/merge-patch+json","body":"{}","dryRun":true}}`},
+		{"pending", `{"action":{"target":"aws","accessLevel":"write"},"cloud":{"host":"ec2.amazonaws.com","method":"POST","path":"/","contentType":"text/plain","body":"Action=X","details":[{"label":"Region","value":"eu-west-1"}]}}`},
+		{"pending", `{"action":{"target":"kubernetes"},"write":{"method":"POST","path":"/api/v1/namespaces/web/pods/c/eviction","subresource":"eviction","contentType":"application/json","body":"{\"kind\":\"Eviction\"}","dryRun":false}}`},
 	} {
 		_, err := db.Write.Exec(`INSERT INTO approvals (id, tool_call_id, kind, request, status, created_at) VALUES (?, ?, 'action', ?, ?, ?)`,
 			ids[i], callID, row.request, row.status, 10+i)
 		require.NoError(t, err)
 	}
 
-	cluster := map[string]any{"target": "Cluster"}
+	cluster := map[string]any{"target": "Kubernetes"}
 	assert.Equal(t, []any{
 		map[string]any{"approval": map[string]any{"id": ids[0], "status": "Approved"}, "action": cluster, "request": map[string]any{
 			"method": "DELETE", "path": "/api/v1/namespaces/web/pods/a", "subresource": "", "contentType": "", "body": "", "dryRun": false,
@@ -2383,7 +2128,7 @@ func TestAMessageCarriesAMemoryCallsScope(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
 		message { seq status toolCalls { action { memory { op name body scope } } } } } }`)
 	defer resp.Body.Close()
 
@@ -2410,7 +2155,7 @@ func TestAMessageCarriesItsSearchesAndCitations(t *testing.T) {
 	answer := sent["chatSend"].(map[string]any)
 	assert.Equal(t, []any{}, answer["citations"], "a new answer cites nothing")
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+answer["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+answer["chatID"].(string)+`") {
 		message { seq status toolCalls { name contract status runsOn action { search { query } } } citations { type url title citedText } } } }`)
 	defer resp.Body.Close()
 
@@ -2450,7 +2195,7 @@ func TestEveryActionKindIsServed(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
 		message { seq status toolCalls { actionKind } } } }`)
 	defer resp.Body.Close()
 
@@ -2487,7 +2232,7 @@ func TestASubagentsCallIsServedUnderItsAgentCall(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
 		message { seq status toolCalls { id name agentCallID action { delegate { prompt agentType model } } } } } }`)
 	defer resp.Body.Close()
 
@@ -2513,7 +2258,7 @@ func TestAToolCallCarriesItsBackgroundTask(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+chatID+`") { message { seq status } } }`)
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+chatID+`") { message { seq status } } }`)
 	awaitChatFrame(t, events, func(f map[string]any) bool {
 		msg, ok := f["message"].(map[string]any)
 		return ok && msg["seq"] == float64(1) && msg["status"] == "Complete"
@@ -2528,7 +2273,7 @@ func TestAToolCallCarriesItsBackgroundTask(t *testing.T) {
 		require.NoError(t, err, q)
 	}
 
-	resp, events = chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+chatID+`") {
+	resp, events = chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+chatID+`") {
 		message { seq toolCalls { action { command { background } } approval { status } background { status exitCode } } } } }`)
 	defer resp.Body.Close()
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool {
@@ -2649,12 +2394,11 @@ func TestAFailedMemoryStoreCarriesNoCode(t *testing.T) {
 	raw := string(postGQL(t, srv.URL, string(body)))
 	assert.Contains(t, raw, `"errors"`)
 	assert.NotContains(t, raw, `"code":"KSTACK_`)
-	assert.Contains(t, string(postGQL(t, srv.URL, `{"query":"{ memoryCounts { count } }"}`)), `"errors"`)
 
 	require.NoError(t, stop(t.Context()))
-	body, _ = json.Marshal(map[string]string{"query": `subscription { memoriesWatch(clusterID: "1") { type } }`})
+	body, _ = json.Marshal(map[string]string{"query": `subscription { memoryCollectionWatch(clusterID: "1") { type } }`})
 	assert.Contains(t, string(postGQL(t, srv.URL, string(body))), `"code":"KSTACK_SERVICE_UNAVAILABLE"`)
-	assert.Contains(t, string(postGQL(t, srv.URL, `{"query":"subscription { memoryCountsWatch { count } }"}`)), `"code":"KSTACK_SERVICE_UNAVAILABLE"`)
+	assert.Contains(t, string(postGQL(t, srv.URL, `{"query":"subscription { memoryCountsStateWatch { count } }"}`)), `"code":"KSTACK_SERVICE_UNAVAILABLE"`)
 }
 
 // memorySave is the mutation for one input, as GraphQL text.
@@ -2712,12 +2456,12 @@ func TestAMemoryRefusalCarriesItsCode(t *testing.T) {
 	t.Fatal("the scope never filled")
 }
 
-func TestMemoriesWatchOpensWithASnapshot(t *testing.T) {
+func TestMemoryCollectionWatchOpensWithASnapshot(t *testing.T) {
 	srv := newMemoryServer(t)
 	mutate(t, srv, memorySave(`clusterID: "1", name: "pages", body: "b"`))
 	mutate(t, srv, memorySave(`clusterID: "2", name: "theirs", body: "b"`))
 
-	resp, events := chatFrames(t, srv, `subscription { memoriesWatch(clusterID: "1") { type memory { name } } }`)
+	resp, events := chatFrames(t, srv, `subscription { memoryCollectionWatch(clusterID: "1") { type memory { name } } }`)
 	defer resp.Body.Close()
 
 	first := awaitChatFrame(t, events, func(map[string]any) bool { return true })
@@ -2725,13 +2469,11 @@ func TestMemoriesWatchOpensWithASnapshot(t *testing.T) {
 	assert.Equal(t, "Bookmark", firstChatFrameType(t, events))
 }
 
-func TestMemoryCountsQueryAndWatchCoverOtherClusters(t *testing.T) {
+func TestMemoryCountsStateWatchCoversOtherClusters(t *testing.T) {
 	srv := newMemoryServer(t)
 	mutate(t, srv, memorySave(`clusterID: "2", name: "other", body: "b"`))
-	data, _ := mutation(t, srv.URL, `{ memoryCounts { clusterID count } }`)
-	assert.Equal(t, []any{map[string]any{"clusterID": "2", "count": float64(1)}}, data["memoryCounts"])
 
-	resp, events := chatFrames(t, srv, `subscription { memoryCountsWatch { clusterID count } }`)
+	resp, events := chatFrames(t, srv, `subscription { memoryCountsStateWatch { clusterID count } }`)
 	defer resp.Body.Close()
 	readCounts := func() any {
 		t.Helper()
@@ -2742,7 +2484,7 @@ func TestMemoryCountsQueryAndWatchCoverOtherClusters(t *testing.T) {
 				require.True(t, ok, "counts stream closed")
 				var payload struct {
 					Data struct {
-						Counts []any `json:"memoryCountsWatch"`
+						Counts []any `json:"memoryCountsStateWatch"`
 					}
 				}
 				if json.Unmarshal([]byte(ev.data), &payload) == nil && payload.Data.Counts != nil {
@@ -2753,7 +2495,7 @@ func TestMemoryCountsQueryAndWatchCoverOtherClusters(t *testing.T) {
 			}
 		}
 	}
-	assert.Equal(t, data["memoryCounts"], readCounts())
+	assert.Equal(t, []any{map[string]any{"clusterID": "2", "count": float64(1)}}, readCounts())
 	mutate(t, srv, memorySave(`clusterID: null, name: "shared", body: "b"`))
 	assert.Equal(t, []any{
 		map[string]any{"clusterID": nil, "count": float64(1)},
@@ -2771,7 +2513,7 @@ func TestAUsageLimitArrivesWithItsKind(t *testing.T) {
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+chatID+`") { message { seq status error failure } } }`)
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+chatID+`") { message { seq status error failure } } }`)
 	defer resp.Body.Close()
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool {
 		msg, ok := f["message"].(map[string]any)
@@ -2791,7 +2533,7 @@ func TestAnAgentsTaskAndWaitAreServed(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+chatID+`") { message { seq status } } }`)
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+chatID+`") { message { seq status } } }`)
 	awaitChatFrame(t, events, func(f map[string]any) bool {
 		msg, ok := f["message"].(map[string]any)
 		return ok && msg["seq"] == float64(1) && msg["status"] == "Complete"
@@ -2809,7 +2551,7 @@ func TestAnAgentsTaskAndWaitAreServed(t *testing.T) {
 		require.NoError(t, err, q)
 	}
 
-	resp, events = chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+chatID+`") {
+	resp, events = chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+chatID+`") {
 		message { seq awaitingApproval toolCalls { background { status report } } } } }`)
 	defer resp.Body.Close()
 	frame := awaitChatFrame(t, events, func(f map[string]any) bool {
@@ -2822,7 +2564,7 @@ func TestAnAgentsTaskAndWaitAreServed(t *testing.T) {
 		"background": map[string]any{"status": "Completed", "report": "Two pods."},
 	}}, msg["toolCalls"])
 
-	list, chats := chatFrames(t, srv, `subscription { chatsWatch { chat { id awaitingApproval } } }`)
+	list, chats := chatFrames(t, srv, `subscription { chatCollectionWatch { chat { id awaitingApproval } } }`)
 	defer list.Body.Close()
 	awaitChatFrame(t, chats, func(f map[string]any) bool {
 		chat, ok := f["chat"].(map[string]any)
@@ -2838,7 +2580,7 @@ func TestAKubeQueryCallServesItsQuery(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
 		message { seq status toolCalls { action { description kubeQuery { sql limit } } } } } }`)
 	defer resp.Body.Close()
 
@@ -2858,7 +2600,7 @@ func TestALogsViewCallServesWhenItResolved(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 
-	resp, events := chatFrames(t, srv, `subscription { chatMessagesWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
+	resp, events := chatFrames(t, srv, `subscription { chatMessageCollectionWatch(chatID: "`+sent["chatSend"].(map[string]any)["chatID"].(string)+`") {
 		message { seq status toolCalls { action { logsView { pinToEnd resolvedAt } } } } } }`)
 	defer resp.Body.Close()
 
@@ -2871,22 +2613,22 @@ func TestALogsViewCallServesWhenItResolved(t *testing.T) {
 	}}}, frame["message"].(map[string]any)["toolCalls"])
 }
 
-// The sandbox query answers the status the app built, reason and all.
-func TestTheSandboxQueryAnswersTheStatus(t *testing.T) {
-	srv := newSandboxedChatServer(t, sandbox.Status{Available: true, Reason: "bwrap at /usr/bin/bwrap", NetworkReason: "pasta not found"})
+// sandboxStateGet answers the state the app built, reason and all.
+func TestSandboxStateGetAnswersTheState(t *testing.T) {
+	srv := newSandboxedChatServer(t, sandbox.State{Available: true, Reason: "bwrap at /usr/bin/bwrap", NetworkReason: "pasta not found"})
 
-	data := mutate(t, srv, `{ sandbox { available reason networkAvailable networkReason } }`)
+	data := mutate(t, srv, `{ sandboxStateGet { available reason networkAvailable networkReason } }`)
 
 	assert.Equal(t, map[string]any{
 		"available": true, "reason": "bwrap at /usr/bin/bwrap", "networkAvailable": false, "networkReason": "pasta not found",
-	}, data["sandbox"])
+	}, data["sandboxStateGet"])
 }
 
 // The network switch answers the chat it committed, and the send carries the
 // switch its sender saw and the turn's toggle: a stale switch is refused, and
 // so is the toggle where network is unavailable.
 func TestChatNetworkEnabledSetServesTheSwitchedChat(t *testing.T) {
-	srv := newSandboxedChatServer(t, sandbox.Status{Available: true, NetworkAvailable: true})
+	srv := newSandboxedChatServer(t, sandbox.State{Available: true, NetworkAvailable: true})
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: true,
 		providerID: "fake", modelID: "fake", effort: "high", requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
@@ -2899,7 +2641,7 @@ func TestChatNetworkEnabledSetServesTheSwitchedChat(t *testing.T) {
 	raw = postGQL(t, srv.URL, `{"query":"mutation { chatSend(chatID: \"`+chatID+`\", mode: Chat, clusterID: \"1\", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: \"fake\", modelID: \"fake\", effort: \"high\", requestID: \"`+appdb.NewID()+`\", content: \"and?\") { id } }"}`)
 	assert.Contains(t, string(raw), `"code":"KSTACK_CHAT_NETWORK_CHANGED"`)
 
-	none := newSandboxedChatServer(t, sandbox.Status{Available: true, NetworkReason: "pasta not found"})
+	none := newSandboxedChatServer(t, sandbox.State{Available: true, NetworkReason: "pasta not found"})
 	raw = postGQL(t, none.URL, `{"query":"mutation { chatSend(mode: Chat, clusterID: \"1\", sandboxDisabled: false, networkEnabled: false, networkThisTurn: true, providerID: \"fake\", modelID: \"fake\", effort: \"high\", requestID: \"`+appdb.NewID()+`\", content: \"hi\") { id } }"}`)
 	assert.Contains(t, string(raw), `"code":"KSTACK_VALIDATION_ERROR"`)
 }
@@ -2907,7 +2649,7 @@ func TestChatNetworkEnabledSetServesTheSwitchedChat(t *testing.T) {
 // The switch answers the chat it committed, and is refused on a machine with no
 // sandbox.
 func TestChatSandboxDisabledSetServesTheSwitchedChat(t *testing.T) {
-	srv := newSandboxedChatServer(t, sandbox.Status{Available: true})
+	srv := newSandboxedChatServer(t, sandbox.State{Available: true})
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
@@ -2924,32 +2666,6 @@ func TestChatSandboxDisabledSetServesTheSwitchedChat(t *testing.T) {
 	assert.Contains(t, string(raw), `"code":"KSTACK_VALIDATION_ERROR"`)
 }
 
-// sandboxPathServer is a server over a Service whose sync reads open as every
-// run's, with pending outside it, and whose refresh answers resolve; with no
-// sandbox the Service has neither.
-func sandboxPathServer(t *testing.T, available bool, resolve func(context.Context) ([]string, error)) (srv *httptest.Server, open, pending string) {
-	t.Helper()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
-	open, pending = filepath.Join(base, "open"), filepath.Join(base, "pending")
-	require.NoError(t, os.Mkdir(open, 0o755))
-	require.NoError(t, os.Mkdir(pending, 0o755))
-	store, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
-	require.NoError(t, err)
-	svc := settings.NewService(store, nil, nil, "")
-	if available {
-		zones := func() settings.Zones {
-			return settings.Zones{Open: sandbox.FilePolicy{Read: []string{open}}}
-		}
-		svc = settings.NewService(store, zones, resolve, "timeout")
-		_, err := svc.SyncPath(t.Context(), []string{open, pending})
-		require.NoError(t, err)
-	}
-	srv = httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Settings: svc, SandboxStatus: sandbox.Status{Available: available}}))
-	t.Cleanup(srv.Close)
-	return srv, open, pending
-}
-
 // refusal is errs' one error's code and message.
 func refusal(t *testing.T, errs []gqlError) (code, message string) {
 	t.Helper()
@@ -2958,83 +2674,32 @@ func refusal(t *testing.T, errs []gqlError) (code, message string) {
 	return code, errs[0].Message
 }
 
-func TestSandboxPathMutationsAnswerTheList(t *testing.T) {
-	srv, open, pending := sandboxPathServer(t, true, func(context.Context) ([]string, error) {
-		return nil, errors.New("no shell")
-	})
-	entry := func(dir, state, source string) map[string]any {
-		return map[string]any{"dir": dir, "target": dir, "state": state, "source": source, "shared": false}
-	}
-	const fields = `{ dir target state source shared }`
-
-	data, _ := mutation(t, srv.URL, `{ sandboxPath `+fields+` sandboxPathFault sandboxPathResolved }`)
-	assert.Equal(t, []any{entry(open, "Adopted", "Shell"), entry(pending, "Pending", "Shell")}, data["sandboxPath"])
-	assert.Equal(t, "timeout", data["sandboxPathFault"])
-	assert.Equal(t, true, data["sandboxPathResolved"])
-
-	data, _ = mutation(t, srv.URL, `mutation { sandboxPathInclude(dir: "`+jsonEscape(pending)+`", target: "`+jsonEscape(pending)+`") `+fields+` }`)
-	assert.Equal(t, []any{entry(open, "Adopted", "Shell"), entry(pending, "Adopted", "User")}, data["sandboxPathInclude"])
-	data, _ = mutation(t, srv.URL, `mutation { sandboxPathRemove(dir: "`+jsonEscape(open)+`") `+fields+` }`)
-	assert.Equal(t, []any{entry(open, "Gone", "User"), entry(pending, "Adopted", "User")}, data["sandboxPathRemove"])
-
-	for query, message := range map[string]string{
-		`mutation { sandboxPathInclude(dir: "` + jsonEscape(pending) + `", target: "` + jsonEscape(pending) + `") { dir } }`: "That folder is already included.",
-		`mutation { sandboxPathInclude(dir: "` + jsonEscape(pending) + `", target: "/elsewhere") { dir } }`:                  "That folder now leads somewhere else. Check it, then include it again.",
-		`mutation { sandboxPathRemove(dir: "/nowhere") { dir } }`:                                                            "That folder is not in the list.",
-		`mutation { sandboxPathRefresh { dir } }`:                                                                            "Your shell did not answer: no shell.",
-	} {
-		_, errs := mutation(t, srv.URL, query)
-		code, got := refusal(t, errs)
-		assert.Equal(t, "KSTACK_VALIDATION_ERROR", code, query)
-		assert.Equal(t, message, got, query)
-	}
-	data, _ = mutation(t, srv.URL, `{ sandboxPathFault }`)
-	assert.Equal(t, "no shell", data["sandboxPathFault"], "the refresh's fault replaces the launch's")
-}
-
-// A machine with no sandbox answers an empty list and no fault, and refuses
-// every change.
-func TestSandboxPathIsEmptyWithNoSandbox(t *testing.T) {
-	srv, open, _ := sandboxPathServer(t, false, nil)
-
-	data, _ := mutation(t, srv.URL, `{ sandboxPath { dir } sandboxPathFault sandboxPathResolved }`)
-	assert.Equal(t, []any{}, data["sandboxPath"])
-	assert.Nil(t, data["sandboxPathFault"])
-	assert.Equal(t, false, data["sandboxPathResolved"])
-	for _, query := range []string{
-		`mutation { sandboxPathInclude(dir: "` + jsonEscape(open) + `", target: "` + jsonEscape(open) + `") { dir } }`,
-		`mutation { sandboxPathRemove(dir: "` + jsonEscape(open) + `") { dir } }`,
-		`mutation { sandboxPathRefresh { dir } }`,
-	} {
-		_, errs := mutation(t, srv.URL, query)
-		code, _ := refusal(t, errs)
-		assert.Equal(t, "KSTACK_VALIDATION_ERROR", code, query)
-	}
-}
-
-// jsonEscape is s as the inside of a GraphQL string literal.
-func jsonEscape(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b[1 : len(b)-1])
-}
-
-// newPermissionServer is a server over the default cluster fixtures and a
-// settings store over file, which holds body when it is not empty.
-func newPermissionServer(t *testing.T, body string) *httptest.Server {
+// newPermissionServer is a server over the cluster fixtures and settings over
+// an app.db holding their clusters, and a cloud cluster with no kube-context.
+func newPermissionServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	file := filepath.Join(t.TempDir(), "settings.json")
-	if body != "" {
-		require.NoError(t, os.WriteFile(file, []byte(body), 0o600))
+	db := appdbtest.Open(t)
+	for _, q := range []string{
+		`INSERT INTO clusters (id, source, source_key, created_at, updated_at) VALUES ('1', 'kubeconfig', 'prod', 0, 0), ('2', 'kubeconfig', 'staging', 0, 0)`,
+		`INSERT INTO clusters (id, source, source_key, created_at, updated_at) VALUES ('3', 'cloud', '3', 0, 0)`,
+	} {
+		_, err := db.Write.Exec(q)
+		require.NoError(t, err)
 	}
-	cfg, err := settings.Open(file)
+	cfg, err := settings.Open(db)
 	require.NoError(t, err)
-	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ClusterSvc: newFakeClusterService(clusterFixtures()), Settings: settings.NewService(cfg, nil, nil, "")}))
+	// A cluster with no kube-context has no mode of its own, so Settings lists none for it.
+	clusters := append(clusterFixtures(), clusterFixture{id: "3"})
+	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
+		ClusterSvc: newFakeClusterService(clusters), Settings: settings.NewService(cfg, nil, nil, nil, ""),
+		CloudTargets: []permissions.Target{permissions.AWS, permissions.GitHub, permissions.GCP, permissions.Azure},
+	}))
 	t.Cleanup(srv.Close)
 	return srv
 }
 
-const permissionSettingsFields = `defaultMode contexts { context mode source pattern own }
-	rules { effect class context namespace verb group kind line } held`
+const permissionSettingsFields = `targets { target defaultMode accounts { account name clusterID mode source } }
+	rules { effect accessLevel principal target scope service operation resource line }`
 
 // refusalOf posts query and answers its one error's message and code.
 func refusalOf(t *testing.T, srv *httptest.Server, query string) (string, string) {
@@ -3052,123 +2717,179 @@ func refusalOf(t *testing.T, srv *httptest.Server, query string) (string, string
 	return resp.Errors[0].Message, resp.Errors[0].Extensions.Code
 }
 
-// permissionSettings answers each known context's mode and where it comes
-// from, the rules, and the class 5 list in words.
+// targetOf is the modes of target in a permission settings answer.
+func targetOf(t *testing.T, settings any, target string) map[string]any {
+	t.Helper()
+	for _, m := range settings.(map[string]any)["targets"].([]any) {
+		if m := m.(map[string]any); m["target"] == target {
+			return m
+		}
+	}
+	t.Fatalf("no target %s", target)
+	return nil
+}
+
+// permissionSettings answers each target's default mode and its accounts'
+// modes, the always rules, and the two lists in words.
 func TestPermissionSettingsShowsModesAndRules(t *testing.T) {
-	srv := newPermissionServer(t, `{"permissions": {"modes": [{"context": "prod", "mode": "read-only"}], "rules": [{"id": "r", "effect": "deny", "class": 5,
-		"context": "prod*", "verb": "delete", "group": "core", "kind": "namespaces"}]}}`)
+	srv := newPermissionServer(t)
+	mutate(t, srv, `mutation { permissionModeSet(target: Kubernetes, account: "1", mode: ReadOnly) { rules { id } } }`)
+	mutate(t, srv, `mutation { permissionModeSet(target: AWS, account: "123456789012", mode: Auto) { rules { id } } }`)
+	mutate(t, srv, `mutation { permissionRuleAdd(input: {effect: Deny, accessLevel: Destructive, target: Kubernetes, scope: "1", service: "", operation: "delete", resource: "namespaces"}) { rules { id } } }`)
 
-	data := mutate(t, srv, `{ permissionSettings { `+permissionSettingsFields+` destructive } }`)
+	data := mutate(t, srv, `{ permissionSettingsGet { `+permissionSettingsFields+` alwaysAsks accessControl } }`)
 
-	got := data["permissionSettings"].(map[string]any)
-	assert.Equal(t, "Ask", got["defaultMode"])
-	assert.Equal(t, []any{
-		map[string]any{"context": "prod", "mode": "ReadOnly", "source": "Entry", "pattern": "prod", "own": true},
-		map[string]any{"context": "staging", "mode": "Ask", "source": "Default", "pattern": "", "own": false},
-	}, got["contexts"])
+	got := data["permissionSettingsGet"].(map[string]any)
+	kube := targetOf(t, got, "Kubernetes")
+	assert.Equal(t, "Ask", kube["defaultMode"])
+	assert.ElementsMatch(t, []any{
+		map[string]any{"account": "1", "name": "prod", "clusterID": "1", "mode": "ReadOnly", "source": "Entry"},
+		map[string]any{"account": "2", "name": "staging", "clusterID": "2", "mode": "Ask", "source": "Default"},
+	}, kube["accounts"])
+	aws := targetOf(t, got, "AWS")
+	assert.Equal(t, []any{map[string]any{"account": "123456789012", "name": "123456789012", "clusterID": nil, "mode": "Auto", "source": "Entry"}}, aws["accounts"])
 	assert.Equal(t, []any{map[string]any{
-		"effect": "Deny", "class": "Destructive", "context": "prod*", "namespace": "",
-		"verb": "delete", "group": "core", "kind": "namespaces",
-		"line": "Deny destructive delete of core namespaces in prod*",
+		"effect": "Deny", "accessLevel": "Destructive", "principal": nil, "target": "Kubernetes", "scope": "1",
+		"service": "", "operation": "delete", "resource": "namespaces",
+		"line": "Deny destructive delete of core namespaces in prod",
 	}}, got["rules"])
-	assert.NotEmpty(t, got["destructive"])
-	assert.Equal(t, []any{}, got["held"])
+	assert.NotEmpty(t, got["alwaysAsks"])
+	assert.NotEmpty(t, got["accessControl"])
 }
 
 // Each mutation writes the settings and answers them as they now stand.
 func TestPermissionMutationsWriteTheSettings(t *testing.T) {
-	srv := newPermissionServer(t, "")
+	srv := newPermissionServer(t)
+	modeOf := func(data map[string]any, field, target, account string) map[string]any {
+		for _, c := range targetOf(t, data[field], target)["accounts"].([]any) {
+			if m := c.(map[string]any); m["account"] == account {
+				return m
+			}
+		}
+		return nil
+	}
+	const accounts = `targets { target defaultMode accounts { account mode source } }`
 
-	data := mutate(t, srv, `mutation { permissionModeSet(context: "prod", mode: Ask) { contexts { context mode source pattern } } }`)
-	assert.Equal(t, map[string]any{"context": "prod", "mode": "Ask", "source": "Entry", "pattern": "prod"},
-		data["permissionModeSet"].(map[string]any)["contexts"].([]any)[0])
+	data := mutate(t, srv, `mutation { permissionModeSet(target: Kubernetes, account: "1", mode: Auto) { `+accounts+` } }`)
+	assert.Equal(t, map[string]any{"account": "1", "mode": "Auto", "source": "Entry"}, modeOf(data, "permissionModeSet", "Kubernetes", "1"))
 
-	data = mutate(t, srv, `mutation { permissionRuleAdd(input: {effect: Allow, class: UpstreamWrite, context: "staging", namespace: "web"}) {
+	data = mutate(t, srv, `mutation { permissionRuleAdd(input: {effect: Allow, accessLevel: Write, target: Kubernetes, scope: "2/web"}) {
 		rules { id line } } }`)
 	rules := data["permissionRuleAdd"].(map[string]any)["rules"].([]any)
 	require.Len(t, rules, 1)
 	added := rules[0].(map[string]any)
-	assert.Equal(t, "Allow cluster writes in staging / web", added["line"])
-	assert.NoError(t, appdb.ValidateUUID(added["id"].(string)), "the resolver mints the id")
+	assert.Equal(t, "Allow writes in staging / web", added["line"])
+	assert.NoError(t, appdb.ValidateUUID(added["id"].(string)), "the store mints the id")
+
+	data = mutate(t, srv, `mutation { permissionRuleUpdate(id: "`+added["id"].(string)+`", input: {effect: Ask, accessLevel: Write, target: Kubernetes, scope: "2/api"}) {
+		rules { id line } } }`)
+	assert.Equal(t, []any{map[string]any{"id": added["id"], "line": "Ask for writes in staging / api"}},
+		data["permissionRuleUpdate"].(map[string]any)["rules"], "an edit keeps the rule's id")
 
 	data = mutate(t, srv, `mutation { permissionRuleRemove(id: "`+added["id"].(string)+`") { rules { id } } }`)
 	assert.Empty(t, data["permissionRuleRemove"].(map[string]any)["rules"])
 
-	data = mutate(t, srv, `mutation { permissionRuleAdd(input: {effect: Deny, class: SecretRead, context: "dev-*"}) { rules { line } } }`)
-	assert.Equal(t, []any{map[string]any{"line": "Deny Secret reads in dev-*"}}, data["permissionRuleAdd"].(map[string]any)["rules"])
+	data = mutate(t, srv, `mutation { permissionRuleAdd(input: {effect: Deny, accessLevel: DataRead, principal: Subagent}) { rules { principal target line } } }`)
+	assert.Equal(t, []any{map[string]any{"principal": "Subagent", "target": nil, "line": "Deny data reads by subagent everywhere"}},
+		data["permissionRuleAdd"].(map[string]any)["rules"])
 
-	data = mutate(t, srv, `mutation { permissionModeClear(context: "prod") { contexts { context source } } }`)
-	assert.Equal(t, map[string]any{"context": "prod", "source": "Default"}, data["permissionModeClear"].(map[string]any)["contexts"].([]any)[0])
+	data = mutate(t, srv, `mutation { permissionModeClear(target: Kubernetes, account: "1") { `+accounts+` } }`)
+	assert.Equal(t, map[string]any{"account": "1", "mode": "Ask", "source": "Default"}, modeOf(data, "permissionModeClear", "Kubernetes", "1"))
 
-	data = mutate(t, srv, `mutation { permissionDefaultModeSet(mode: Auto) { defaultMode contexts { context mode } } }`)
-	set := data["permissionDefaultModeSet"].(map[string]any)
-	assert.Equal(t, "Auto", set["defaultMode"])
-	assert.Equal(t, map[string]any{"context": "staging", "mode": "Auto"}, set["contexts"].([]any)[1])
+	data = mutate(t, srv, `mutation { permissionDefaultModeSet(target: Kubernetes, mode: Auto) { `+accounts+` } }`)
+	assert.Equal(t, "Auto", targetOf(t, data["permissionDefaultModeSet"], "Kubernetes")["defaultMode"])
+	assert.Equal(t, map[string]any{"account": "2", "mode": "Auto", "source": "Default"}, modeOf(data, "permissionDefaultModeSet", "Kubernetes", "2"))
+	assert.Equal(t, "Ask", targetOf(t, data["permissionDefaultModeSet"], "GitHub")["defaultMode"], "another target's default is its own")
+
+	data = mutate(t, srv, `mutation { permissionModeSet(target: GitHub, account: "kstackhq", mode: ReadOnly) { `+accounts+` } }`)
+	assert.Equal(t, map[string]any{"account": "kstackhq", "mode": "ReadOnly", "source": "Entry"}, modeOf(data, "permissionModeSet", "GitHub", "kstackhq"))
+	data = mutate(t, srv, `mutation { permissionModeClear(target: GitHub, account: "kstackhq") { `+accounts+` } }`)
+	assert.Empty(t, targetOf(t, data["permissionModeClear"], "GitHub")["accounts"], "a cloud account with no mode is not listed")
 }
 
-// A rule Kstack cannot apply, an edit of a field the file holds unread, and a
-// discard of a field that holds nothing unread are validation errors saying
-// why; a discard ends a hold.
-func TestAPermissionRefusalIsAValidationError(t *testing.T) {
-	srv := newPermissionServer(t, "")
-	message, code := refusalOf(t, srv, `mutation { permissionRuleAdd(input: {effect: Allow, class: Destructive}) { held } }`)
-	assert.Equal(t, "KSTACK_VALIDATION_ERROR", code)
-	assert.Contains(t, message, "allows a destructive write")
-	_, code = refusalOf(t, srv, `mutation { permissionDiscardRefused(field: "permissions.rules") { held } }`)
-	assert.Equal(t, "KSTACK_VALIDATION_ERROR", code)
-	_, code = refusalOf(t, srv, `mutation { permissionRuleRemove(id: "nope") { held } }`)
-	assert.Equal(t, "KSTACK_VALIDATION_ERROR", code)
-
-	srv = newPermissionServer(t, `{"permissions": {"rules": [{"id": "b", "effect": "deny", "class": 9}]}}`)
-	data := mutate(t, srv, `{ permissionSettings { held } }`)
-	assert.Equal(t, []any{"permissions.rules"}, data["permissionSettings"].(map[string]any)["held"])
-	message, code = refusalOf(t, srv, `mutation { permissionRuleAdd(input: {effect: Deny, class: UpstreamWrite}) { held } }`)
-	assert.Equal(t, "KSTACK_VALIDATION_ERROR", code)
-	assert.Contains(t, message, "cannot read")
-
-	data = mutate(t, srv, `mutation { permissionDiscardRefused(field: "permissions.rules") { held } }`)
-	assert.Equal(t, []any{}, data["permissionDiscardRefused"].(map[string]any)["held"])
+// A rule Kstack cannot apply, an unknown rule, and a mode for an account
+// Settings does not list are refused, each saying why.
+func TestAPermissionRefusalCarriesItsCode(t *testing.T) {
+	srv := newPermissionServer(t)
+	for query, want := range map[string]struct{ code, message string }{
+		`mutation { permissionRuleAdd(input: {effect: Allow, accessLevel: Destructive, target: Kubernetes, scope: "1"}) { rules { id } } }`:         {"KSTACK_VALIDATION_ERROR", "allows a destructive change"},
+		`mutation { permissionRuleAdd(input: {effect: Allow, accessLevel: Read, target: Kubernetes, scope: "1"}) { rules { id } } }`:                {"KSTACK_VALIDATION_ERROR", "names reads or reach"},
+		`mutation { permissionRuleRemove(id: "nope") { rules { id } } }`:                                                                            {"KSTACK_VALIDATION_ERROR", "no rule has this id"},
+		`mutation { permissionRuleUpdate(id: "nope", input: {effect: Deny, accessLevel: Write}) { rules { id } } }`:                                 {"KSTACK_VALIDATION_ERROR", "no rule has this id"},
+		`mutation { permissionRuleUpdate(id: "nope", input: {effect: Allow, accessLevel: Read, target: Kubernetes, scope: "1"}) { rules { id } } }`: {"KSTACK_VALIDATION_ERROR", "names reads or reach"},
+		`mutation { permissionModeSet(target: Kubernetes, account: "9", mode: Auto) { rules { id } } }`:                                             {"KSTACK_RECORD_NOT_FOUND", ""},
+		`mutation { permissionModeClear(target: Kubernetes, account: "9") { rules { id } } }`:                                                       {"KSTACK_RECORD_NOT_FOUND", ""},
+		`mutation { permissionModeSet(target: Kubernetes, account: "3", mode: Auto) { rules { id } } }`:                                             {"KSTACK_VALIDATION_ERROR", "kube-context"},
+		`mutation { permissionModeSet(target: AWS, account: "a/b", mode: Auto) { rules { id } } }`:                                                  {"KSTACK_VALIDATION_ERROR", "an account is one name"},
+		`mutation { permissionModeSet(target: AWS, account: "*", mode: Auto) { rules { id } } }`:                                                    {"KSTACK_VALIDATION_ERROR", "an account is one name"},
+		`mutation { permissionModeClear(target: AWS, account: "*") { rules { id } } }`:                                                              {"KSTACK_VALIDATION_ERROR", "an account is one name"},
+		`mutation { permissionRuleAdd(input: {effect: Allow, accessLevel: Write}) { rules { id } } }`:                                               {"KSTACK_VALIDATION_ERROR", "allows on every target or account"},
+		`mutation { permissionRuleAdd(input: {effect: Deny, accessLevel: Write, target: Kubernetes, scope: "9/**"}) { rules { id } } }`:             {"KSTACK_RECORD_NOT_FOUND", ""},
+		`mutation { permissionRuleAdd(input: {effect: Deny, accessLevel: Write, target: Kubernetes, scope: "3"}) { rules { id } } }`:                {"KSTACK_VALIDATION_ERROR", "kube-context"},
+	} {
+		message, code := refusalOf(t, srv, query)
+		assert.Equal(t, want.code, code, query)
+		assert.Contains(t, message, want.message, query)
+	}
+	data := mutate(t, srv, `{ permissionSettingsGet { rules { id } } }`)
+	assert.Empty(t, data["permissionSettingsGet"].(map[string]any)["rules"], "nothing was written")
 }
 
-// A default mode the file holds that Kstack cannot read is held until the user
-// sets one.
-func TestADefaultModeIsHeldUntilItIsSet(t *testing.T) {
-	srv := newPermissionServer(t, `{"permissions": {"defaultMode": "readonly"}}`)
-	data := mutate(t, srv, `{ permissionSettings { held } }`)
-	assert.Equal(t, []any{"permissions.defaultMode"}, data["permissionSettings"].(map[string]any)["held"])
-
-	data = mutate(t, srv, `mutation { permissionDefaultModeSet(mode: Auto) { held } }`)
-	assert.Equal(t, []any{}, data["permissionDefaultModeSet"].(map[string]any)["held"])
-}
-
-// The settings read the known contexts off the cluster service, so a list it
-// cannot answer fails the query rather than drawing no contexts.
+// The settings read the clusters off the cluster service, so a list it cannot
+// answer fails the query rather than drawing no clusters.
 func TestPermissionSettingsFailsWithTheClusterList(t *testing.T) {
-	cfg, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
-	require.NoError(t, err)
 	svc := newFakeClusterService(clusterFixtures())
 	svc.listErr = errors.New("store closed")
-	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ClusterSvc: svc, Settings: settings.NewService(cfg, nil, nil, "")}))
+	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ClusterSvc: svc, Settings: testSettings(t)}))
 	t.Cleanup(srv.Close)
 
-	_, code := refusalOf(t, srv, `{ permissionSettings { held } }`)
+	_, code := refusalOf(t, srv, `{ permissionSettingsGet { rules { id } } }`)
 
 	assert.NotEqual(t, "KSTACK_VALIDATION_ERROR", code)
 }
 
-// A rule of a class nothing decides — a new host — is refused, so a saved
-// rule always acts.
-func TestARuleNothingDecidesIsRefused(t *testing.T) {
-	srv := newPermissionServer(t, "")
-	for _, input := range []string{
-		`{effect: Allow, class: NewHost, context: "dev"}`,
+// A change that took, whose answer could not be read after, says it took:
+// KSTACK_SAVED_UNREAD, never a refusal.
+func TestAPermissionChangeThatTookSaysSoWhenTheAnswerFails(t *testing.T) {
+	db := appdbtest.Open(t)
+	cfg, err := settings.Open(db)
+	require.NoError(t, err)
+	svc := newFakeClusterService(clusterFixtures())
+	svc.listErr = errors.New("store closed")
+	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ClusterSvc: svc, Settings: settings.NewService(cfg, nil, nil, nil, "")}))
+	t.Cleanup(srv.Close)
+
+	message, code := refusalOf(t, srv, `mutation { permissionRuleAdd(input: {effect: Deny, accessLevel: Write}) { rules { id } } }`)
+
+	assert.Equal(t, "KSTACK_SAVED_UNREAD", code)
+	assert.Contains(t, message, "The change was saved")
+	rules, err := cfg.Rules(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, rules, 1, "the rule took")
+}
+
+// A read of the modes or the rules that fails fails the query: Settings never
+// draws a default it did not read.
+func TestPermissionSettingsFailsWithTheirRead(t *testing.T) {
+	for name, c := range map[string]struct {
+		table    string
+		clusters []clusterFixture
+	}{
+		"the modes": {"permission_modes", clusterFixtures()},
+		"the rules": {"permission_rules", clusterFixtures()},
 	} {
-		message, code := refusalOf(t, srv, `mutation { permissionRuleAdd(input: `+input+`) { held } }`)
-		assert.Equal(t, "KSTACK_VALIDATION_ERROR", code, input)
-		assert.Contains(t, message, "names a class no rule decides", input)
+		db := appdbtest.Open(t)
+		cfg, err := settings.Open(db)
+		require.NoError(t, err)
+		_, err = db.Write.Exec(`DROP TABLE ` + c.table)
+		require.NoError(t, err)
+		srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{ClusterSvc: newFakeClusterService(c.clusters), Settings: settings.NewService(cfg, nil, nil, nil, "")}))
+		t.Cleanup(srv.Close)
+
+		message, code := refusalOf(t, srv, `{ permissionSettingsGet { rules { id } } }`)
+		assert.NotEqual(t, "KSTACK_VALIDATION_ERROR", code, name)
+		assert.Contains(t, message, c.table, name)
 	}
-	data := mutate(t, srv, `{ permissionSettings { rules { id } } }`)
-	assert.Empty(t, data["permissionSettings"].(map[string]any)["rules"], "nothing was written")
 }
 
 // A cluster write carries the action the proxy classified it as: its summary
@@ -3179,8 +2900,8 @@ func TestAClusterWriteCarriesItsAction(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
-	query := `subscription { chatMessagesWatch(chatID: "` + chatID + `") {
-		message { seq status toolCalls { sandboxActions { action { summary class context namespace verb group kind grantable commandRule chatRule } } } } } }`
+	query := `subscription { chatMessageCollectionWatch(chatID: "` + chatID + `") {
+		message { seq status toolCalls { sandboxActions { action { target summary accessLevel principal scope accountName service operation resource name once grantable commandRule chatRule } } } } } }`
 	settled := func(f map[string]any) bool {
 		msg, ok := f["message"].(map[string]any)
 		return ok && msg["seq"] == float64(1) && msg["status"] == "Complete"
@@ -3192,9 +2913,10 @@ func TestAClusterWriteCarriesItsAction(t *testing.T) {
 	var callID string
 	require.NoError(t, db.Read.QueryRow(`SELECT id FROM tool_calls`).Scan(&callID))
 	_, err := db.Write.Exec(`INSERT INTO approvals (id, tool_call_id, kind, request, status, created_at) VALUES (?, ?, 'action', ?, 'denied', 1)`,
-		appdb.NewID(), callID, `{"action":{"class":4,"context":"dev","namespace":"web","verb":"delete","group":"core","kind":"pods","name":"x",
-		"summary":"Delete pods/x in web on dev","dryRun":false},"grantable":true,
-		"commandRule":"Allow delete of core pods in dev / web for this command","chatRule":"Allow cluster writes in dev / web",
+		appdb.NewID(), callID, `{"action":{"principal":"","target":"kubernetes","accessLevel":"write","scope":"","accountName":"dev",
+		"service":"","operation":"delete","resource":"pods","name":"x","summary":"Delete pods/x in web on dev","dryRun":false,
+		"confined":false,"once":false},"grantable":true,
+		"commandRule":"Allow delete of core pods in dev / web for this command","chatRule":"Allow writes in dev / web",
 		"write":{"method":"DELETE","path":"/api/v1/namespaces/web/pods/x"}}`)
 	require.NoError(t, err)
 
@@ -3203,34 +2925,66 @@ func TestAClusterWriteCarriesItsAction(t *testing.T) {
 	f := awaitChatFrame(t, events, settled)
 	writes := f["message"].(map[string]any)["toolCalls"].([]any)[0].(map[string]any)["sandboxActions"].([]any)
 	assert.Equal(t, []any{map[string]any{"action": map[string]any{
-		"summary": "Delete pods/x in web on dev", "class": "UpstreamWrite", "context": "dev", "namespace": "web",
-		"verb": "delete", "group": "core", "kind": "pods", "grantable": true,
-		"commandRule": "Allow delete of core pods in dev / web for this command", "chatRule": "Allow cluster writes in dev / web",
+		"target": "Kubernetes", "summary": "Delete pods/x in web on dev", "accessLevel": "Write", "principal": nil,
+		"scope": "", "accountName": "dev", "service": "", "operation": "delete", "resource": "pods", "name": "x",
+		"once": false, "grantable": true,
+		"commandRule": "Allow delete of core pods in dev / web for this command", "chatRule": "Allow writes in dev / web",
 	}}}, writes)
 }
 
-// chatGrants lists a chat's rules by their lines, and chatGrantRemove answers
-// the list without the one removed; an id the chat does not hold and a chat
-// that is gone are each not found.
-func TestChatGrantsListAndRemove(t *testing.T) {
+// A rule's line names its cluster off the cluster service, so a read that
+// fails fails the line, and a rule naming no cluster reads none.
+func TestARulesLineFailsWithItsClustersRead(t *testing.T) {
+	wantErr := errors.New("store closed")
+	rules := (&graph.Resolver{ClusterSvc: errClusterService{err: wantErr}}).PermissionRule()
+	rule := func(effect permissions.Effect, target, scope string) *permissions.Rule {
+		return &permissions.Rule{Effect: effect, AccessLevel: permissions.Write, Principal: "*", Target: target, Scope: scope, Service: "*", Operation: "*", Resource: "*"}
+	}
+
+	_, err := rules.Line(t.Context(), rule(permissions.Allow, "kubernetes", "1/**"))
+	assert.ErrorIs(t, err, wantErr)
+	line, err := rules.Line(t.Context(), rule(permissions.Deny, "*", "*"))
+	require.NoError(t, err)
+	assert.Equal(t, "Deny writes everywhere", line)
+	line, err = rules.Line(t.Context(), rule(permissions.Allow, "aws", "123456789012/eu-west-1"))
+	require.NoError(t, err)
+	assert.Equal(t, "Allow writes in AWS 123456789012 / eu-west-1", line, "a cloud account is named by itself")
+}
+
+// An action's principal is null for a stored action that names none.
+func TestAnActionsPrincipalIsNullWhenItNamesNone(t *testing.T) {
+	actions := (&graph.Resolver{}).PermissionAction()
+	got, err := actions.Principal(t.Context(), &chat.PermissionAction{Action: permissions.Action{Principal: permissions.Subagent}})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, permissions.Subagent, *got)
+	got, err = actions.Principal(t.Context(), &chat.PermissionAction{})
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+// chatPermissionRules lists a chat's rules by their lines, and
+// chatPermissionRuleRemove answers the list without the one removed; an id the
+// chat does not hold and a chat that is gone are each not found.
+func TestChatPermissionRulesListAndRemove(t *testing.T) {
 	srv, db, _ := newChatServerOver(t)
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
 	id := appdb.NewID()
-	_, err := db.Write.Exec(`INSERT INTO chat_grants (id, chat_id, rule, created_at) VALUES (?, ?, ?, 1)`,
-		id, chatID, `{"id":"`+id+`","effect":"allow","class":4,"context":"dev","namespace":"web"}`)
+	_, err := db.Write.Exec(`INSERT INTO permission_rules (id, chat_id, effect, access_level, principal, target, scope, service, operation, resource, created_at, updated_at)
+		VALUES (?, ?, 'allow', 'write', '*', 'kubernetes', '1/web', '*', '*', '*', 1, 1)`, id, chatID)
 	require.NoError(t, err)
 
-	data := mutate(t, srv, `query { chatGrants(chatID: "`+chatID+`") { id line } }`)
-	assert.Equal(t, []any{map[string]any{"id": id, "line": "Allow cluster writes in dev / web"}}, data["chatGrants"])
+	data := mutate(t, srv, `query { chatPermissionRulesGet(chatID: "`+chatID+`") { id scope line } }`)
+	assert.Equal(t, []any{map[string]any{"id": id, "scope": "1/web", "line": "Allow writes in 1 / web"}}, data["chatPermissionRulesGet"], "a cluster the service does not list is named by its id")
 
-	_, code := refusalOf(t, srv, `mutation { chatGrantRemove(chatID: "`+chatID+`", id: "`+appdb.NewID()+`") { id } }`)
+	_, code := refusalOf(t, srv, `mutation { chatPermissionRuleRemove(chatID: "`+chatID+`", id: "`+appdb.NewID()+`") { id } }`)
 	assert.Equal(t, "KSTACK_RECORD_NOT_FOUND", code)
-	data = mutate(t, srv, `mutation { chatGrantRemove(chatID: "`+chatID+`", id: "`+id+`") { id } }`)
-	assert.Equal(t, []any{}, data["chatGrantRemove"])
+	data = mutate(t, srv, `mutation { chatPermissionRuleRemove(chatID: "`+chatID+`", id: "`+id+`") { id } }`)
+	assert.Equal(t, []any{}, data["chatPermissionRuleRemove"])
 
-	_, code = refusalOf(t, srv, `mutation { chatGrantRemove(chatID: "`+appdb.NewID()+`", id: "`+id+`") { id } }`)
+	_, code = refusalOf(t, srv, `mutation { chatPermissionRuleRemove(chatID: "`+appdb.NewID()+`", id: "`+id+`") { id } }`)
 	assert.Equal(t, "KSTACK_RECORD_NOT_FOUND", code)
 }
 
@@ -3242,7 +2996,7 @@ func TestAClusterWriteCarriesItsDurationAndDiff(t *testing.T) {
 	sent := mutate(t, srv, `mutation { chatSend(mode: Chat, clusterID: "1", sandboxDisabled: false, networkEnabled: false, networkThisTurn: false, providerID: "fake", modelID: "fake", effort: "high",
 		requestID: "`+appdb.NewID()+`", content: "hi") { chatID } }`)
 	chatID := sent["chatSend"].(map[string]any)["chatID"].(string)
-	query := `subscription { chatMessagesWatch(chatID: "` + chatID + `") {
+	query := `subscription { chatMessageCollectionWatch(chatID: "` + chatID + `") {
 		message { seq status toolCalls { sandboxActions { approval { status duration } request { ... on ClusterWrite { diff diffCut diffError } } } } } } }`
 	settled := func(f map[string]any) bool {
 		msg, ok := f["message"].(map[string]any)
@@ -3276,7 +3030,7 @@ func TestAClusterWriteCarriesItsDurationAndDiff(t *testing.T) {
 }
 
 // fakeProber probes each tool as found and passing but for helm, which
-// fails.
+// fails, and a refused one, which it leaves.
 // A probe runs when the test says: StartProbe publishes it running and
 // keeps what it was asked, and finish runs it and publishes its end.
 type fakeProber struct {
@@ -3299,7 +3053,7 @@ func (f *fakeProber) StartProbe(registered []settings.Executable) {
 	f.hub.Sender().Send(bash.ProbeState{Probing: true, Probes: f.probes, Last: f.last}) //nolint:errcheck // never closed
 }
 
-func (f *fakeProber) WatchProbe() *watch.Receiver[bash.ProbeState] { return f.hub.Receiver() }
+func (f *fakeProber) WatchProbeState() *watch.Receiver[bash.ProbeState] { return f.hub.Receiver() }
 
 // finish runs the probe StartProbe was asked for and publishes its end.
 func (f *fakeProber) finish() {
@@ -3308,6 +3062,10 @@ func (f *fakeProber) finish() {
 	f.mu.Unlock()
 	var probed []bash.ExecutableReport
 	for _, report := range f.Report(registered) {
+		if report.Refusal != "" { // never probed
+			probed = append(probed, report)
+			continue
+		}
 		report.Probed, report.Resolved, report.OK, report.Version, report.Error = true, "/bin/"+report.Name, report.Name != "helm", "v1", ""
 		if report.Name == "helm" {
 			report.Error = "Exit code 1"
@@ -3320,52 +3078,47 @@ func (f *fakeProber) finish() {
 	f.hub.Sender().Send(bash.ProbeState{Probes: f.probes, Last: probed}) //nolint:errcheck // never closed
 }
 
-// Report is the curated tools then registered, each as the last probe found
-// it, else not probed yet.
+// Report is bash.ReportOver the last probe.
 func (f *fakeProber) Report(registered []settings.Executable) []bash.ExecutableReport {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var tools []settings.Executable
-	tools = append(tools, settings.CuratedExecutables...)
-	tools = append(tools, registered...)
-	var out []bash.ExecutableReport
-	for i, tool := range tools {
-		j := slices.IndexFunc(f.last, func(r bash.ExecutableReport) bool { return r.Executable == tool })
-		if j >= 0 {
-			out = append(out, f.last[j])
-			continue
-		}
-		out = append(out, bash.ExecutableReport{Executable: tool, Registered: i >= len(settings.CuratedExecutables), Error: "not probed yet"})
-	}
-	return out
+	return bash.ReportOver(f.last, registered)
+}
+
+// started is how many probes StartProbe was asked for.
+func (f *fakeProber) started() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.probes
 }
 
 // sandboxExecutablesServer is a server over a fake prober and a settings store,
 // on a machine with a sandbox or without.
-func sandboxExecutablesServer(t *testing.T, available bool) (*httptest.Server, *fakeProber) {
+func sandboxExecutablesServer(t *testing.T, available bool) (*httptest.Server, *fakeProber, *appdb.DB) {
 	t.Helper()
-	store, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	db := appdbtest.Open(t)
+	store, err := settings.Open(db)
 	require.NoError(t, err)
 	prober := newFakeProber()
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
-		Settings:      settings.NewService(store, nil, nil, ""),
-		SandboxStatus: sandbox.Status{Available: available},
-		Executables:   prober,
+		Settings:     settings.NewService(store, nil, nil, nil, ""),
+		SandboxState: sandbox.State{Available: available},
+		Executables:  prober,
 	}))
 	t.Cleanup(srv.Close)
-	return srv, prober
+	return srv, prober, db
 }
 
-// executablesReport is the first sandboxExecutablesWatch frame on events that probing
-// and names describe: a gauge over two receivers can say one thing twice,
+// executablesReport is the first sandboxExecutablesStateWatch frame on events that probing
+// and names describe: a state watch over two receivers can say one thing twice,
 // so a frame is never counted.
 func executablesReport(t *testing.T, events <-chan sseEvent, probing bool, names []string) map[string]any {
 	t.Helper()
 	for {
-		ev := testutil.Recv(t, events, "a sandboxExecutablesWatch frame")
+		ev := testutil.Recv(t, events, "a sandboxExecutablesStateWatch frame")
 		var payload struct {
 			Data struct {
-				Report map[string]any `json:"sandboxExecutablesWatch"`
+				Report map[string]any `json:"sandboxExecutablesStateWatch"`
 			} `json:"data"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(ev.data), &payload), ev.data)
@@ -3376,7 +3129,7 @@ func executablesReport(t *testing.T, events <-chan sseEvent, probing bool, names
 	}
 }
 
-const sandboxExecutableFields = `{ name invocation registered probed resolved shim target ok version error }`
+const sandboxExecutableFields = `{ name invocation registered probed resolved shim target ok version error refusal }`
 
 // namesOf is each tool's name in tools, a list off the wire.
 func namesOf(tools any) []string {
@@ -3387,29 +3140,27 @@ func namesOf(tools any) []string {
 	return names
 }
 
-// The query, the probe, register and remove each answer the whole report in
+// The watch, the probe, register and remove each answer the whole report in
 // the list's order: an executable listed since the last probe unprobed. The probe
 // answers the report as it stands and its end reaches the watch, which
 // carries whether one runs and re-draws when the registered tools change.
 // Each refusal is a KSTACK_VALIDATION_ERROR in the user's words.
 func TestSandboxExecutableMutationsAnswerTheReport(t *testing.T) {
-	srv, prober := sandboxExecutablesServer(t, true)
+	srv, prober, _ := sandboxExecutablesServer(t, true)
 	curated := []string{"kubectl", "helm", "kustomize", "git", "jq", "yq"}
 
-	data, _ := mutation(t, srv.URL, `{ sandboxExecutables `+sandboxExecutableFields+` }`)
-	assert.Equal(t, curated, namesOf(data["sandboxExecutables"]))
-	first := data["sandboxExecutables"].([]any)[0].(map[string]any)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesStateWatch { probing probes executables `+sandboxExecutableFields+` } }`)
+	defer resp.Body.Close()
+	events := sseEvents(t, resp)
+	report := executablesReport(t, events, false, curated)
+	assert.Equal(t, float64(0), report["probes"])
+	first := report["executables"].([]any)[0].(map[string]any)
 	assert.Equal(t, false, first["probed"])
 	assert.Equal(t, "not probed yet", first["error"])
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesWatch { probing probes executables `+sandboxExecutableFields+` } }`)
-	defer resp.Body.Close()
-	events := sseEvents(t, resp)
-	assert.Equal(t, float64(0), executablesReport(t, events, false, curated)["probes"])
-
-	data, _ = mutation(t, srv.URL, `mutation { sandboxExecutablesProbe `+sandboxExecutableFields+` }`)
+	data, _ := mutation(t, srv.URL, `mutation { sandboxExecutablesProbe `+sandboxExecutableFields+` }`)
 	assert.Equal(t, false, data["sandboxExecutablesProbe"].([]any)[0].(map[string]any)["probed"], "the report as it stands")
-	report := executablesReport(t, events, true, curated)
+	report = executablesReport(t, events, true, curated)
 	assert.Equal(t, false, report["executables"].([]any)[0].(map[string]any)["probed"])
 	assert.Equal(t, float64(1), report["probes"])
 
@@ -3419,7 +3170,7 @@ func TestSandboxExecutableMutationsAnswerTheReport(t *testing.T) {
 	kubectl := report["executables"].([]any)[0].(map[string]any)
 	assert.Equal(t, map[string]any{
 		"name": "kubectl", "invocation": "kubectl version --client", "registered": false, "probed": true,
-		"resolved": "/bin/kubectl", "shim": false, "target": "", "ok": true, "version": "v1", "error": "",
+		"resolved": "/bin/kubectl", "shim": false, "target": "", "ok": true, "version": "v1", "error": "", "refusal": nil,
 	}, kubectl)
 
 	data, _ = mutation(t, srv.URL, `mutation { sandboxExecutableRegister(name: "k9s") `+sandboxExecutableFields+` }`)
@@ -3454,9 +3205,9 @@ func TestSandboxExecutableMutationsAnswerTheReport(t *testing.T) {
 }
 
 // A prober that shuts its feed down ends the watch, which has nothing left to report.
-func TestSandboxExecutablesWatchEndsWithTheProbersFeed(t *testing.T) {
-	srv, prober := sandboxExecutablesServer(t, true)
-	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesWatch { probing executables { name } } }`)
+func TestSandboxExecutablesStateWatchEndsWithTheProbersFeed(t *testing.T) {
+	srv, prober, _ := sandboxExecutablesServer(t, true)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesStateWatch { probing executables { name } } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	executablesReport(t, events, false, []string{"kubectl", "helm", "kustomize", "git", "jq", "yq"})
@@ -3466,14 +3217,11 @@ func TestSandboxExecutablesWatchEndsWithTheProbersFeed(t *testing.T) {
 	testutil.WaitClosed(t, events, "the watch to end with the feed")
 }
 
-// A machine with no sandbox answers no tools, on the query and the watch,
-// and refuses the probe and a register.
+// A machine with no sandbox watches no tools, and refuses the probe and a register.
 func TestSandboxExecutablesAreEmptyWithNoSandbox(t *testing.T) {
-	srv, _ := sandboxExecutablesServer(t, false)
+	srv, _, _ := sandboxExecutablesServer(t, false)
 
-	data, _ := mutation(t, srv.URL, `{ sandboxExecutables { name } }`)
-	assert.Equal(t, []any{}, data["sandboxExecutables"])
-	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesWatch { probing executables { name } } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesStateWatch { probing executables { name } } }`)
 	defer resp.Body.Close()
 	executablesReport(t, sseEvents(t, resp), false, nil)
 	for _, query := range []string{
@@ -3489,18 +3237,98 @@ func TestSandboxExecutablesAreEmptyWithNoSandbox(t *testing.T) {
 // With no sandbox, an executable registered on a machine that had one can still be
 // removed, and the answer is the empty report.
 func TestSandboxExecutableRemoveWorksWithNoSandbox(t *testing.T) {
-	store, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	store, err := settings.Open(appdbtest.Open(t))
 	require.NoError(t, err)
-	require.NoError(t, store.RegisterExecutable("k9s", ""))
+	require.NoError(t, store.RegisterExecutable(t.Context(), "k9s", ""))
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
-		Settings:    settings.NewService(store, nil, nil, ""),
+		Settings:    settings.NewService(store, nil, nil, nil, ""),
 		Executables: newFakeProber(),
 	}))
 	t.Cleanup(srv.Close)
 
 	data, _ := mutation(t, srv.URL, `mutation { sandboxExecutableRemove(name: "k9s") { name } }`)
 	assert.Equal(t, []any{}, data["sandboxExecutableRemove"])
-	assert.Empty(t, store.Get().Executables)
+	registered, err := store.Executables(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, registered)
+}
+
+// A stored row the shape check refuses is listed where it sits with its
+// refusal, unprobed and with no error; its name is already listed, and
+// Remove takes it while the curated executable of that name stays.
+func TestARefusedExecutableIsListedWithItsRefusal(t *testing.T) {
+	srv, prober, db := sandboxExecutablesServer(t, true)
+	_, err := db.Write.Exec(`INSERT INTO executables (name, invocation, created_at) VALUES ('kubectl', 'kubectl version', 1)`)
+	require.NoError(t, err)
+
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesStateWatch { probing executables `+sandboxExecutableFields+` } }`)
+	defer resp.Body.Close()
+	events := sseEvents(t, resp)
+	names := []string{"kubectl", "helm", "kustomize", "git", "jq", "yq", "kubectl"}
+	executablesReport(t, events, false, names)
+	mutation(t, srv.URL, `mutation { sandboxExecutablesProbe { name } }`)
+	executablesReport(t, events, true, names)
+	prober.finish()
+	tools := executablesReport(t, events, false, names)["executables"].([]any)
+	assert.Equal(t, map[string]any{
+		"name": "kubectl", "invocation": "kubectl version", "registered": true, "probed": false,
+		"resolved": "", "shim": false, "target": "", "ok": false, "version": "", "error": "",
+		"refusal": "Kstack probes kubectl already.",
+	}, tools[len(tools)-1])
+	assert.Equal(t, true, tools[0].(map[string]any)["probed"], "the curated kubectl")
+
+	_, errs := mutation(t, srv.URL, `mutation { sandboxExecutableRegister(name: "kubectl") { name } }`)
+	_, got := refusal(t, errs)
+	assert.Equal(t, "That executable is already listed.", got)
+
+	data, _ := mutation(t, srv.URL, `mutation { sandboxExecutableRemove(name: "kubectl") { name registered } }`)
+	assert.Equal(t, []string{"kubectl", "helm", "kustomize", "git", "jq", "yq"}, namesOf(data["sandboxExecutableRemove"]))
+}
+
+// A read of the executables that fails is an error on the probe, which
+// starts no probe; a register or a remove whose write took
+// answers KSTACK_SAVED_UNREAD; and a watch's read on the register's ping ends
+// it with the reason.
+func TestAnExecutablesReadThatFailsIsAnError(t *testing.T) {
+	srv, prober, db := sandboxExecutablesServer(t, true)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesStateWatch { probing executables { name } } }`)
+	defer resp.Body.Close()
+	events := sseEvents(t, resp)
+	executablesReport(t, events, false, []string{"kubectl", "helm", "kustomize", "git", "jq", "yq"})
+
+	// A NULL invocation fails every read; a write still takes.
+	for _, q := range []string{
+		`DROP TABLE executables`,
+		`CREATE TABLE executables (name, invocation, created_at)`,
+		`INSERT INTO executables VALUES ('stern', NULL, 1)`,
+	} {
+		_, err := db.Write.Exec(q)
+		require.NoError(t, err, q)
+	}
+
+	_, errs := mutation(t, srv.URL, `mutation { sandboxExecutablesProbe { name } }`)
+	assert.NotEmpty(t, errs, "the probe")
+	assert.Zero(t, prober.started(), "no probe started")
+
+	for _, query := range []string{
+		`mutation { sandboxExecutableRegister(name: "k9s") { name } }`,
+		`mutation { sandboxExecutableRemove(name: "k9s") { name } }`,
+	} {
+		_, errs = mutation(t, srv.URL, query)
+		code, _ := refusal(t, errs)
+		assert.Equal(t, "KSTACK_SAVED_UNREAD", code, query)
+	}
+
+	ev := testutil.Recv(t, events, "the failure frame")
+	assert.Contains(t, ev.data, `"subscriptionFailed":true`)
+	assert.Contains(t, ev.data, "read the executables")
+	testutil.WaitClosed(t, events, "the watch to end")
+
+	resp = openSSESubscription(t, srv.URL, "", `subscription { sandboxExecutablesStateWatch { probing executables { name } } }`)
+	defer resp.Body.Close()
+	events = sseEvents(t, resp)
+	assert.Contains(t, testutil.Recv(t, events, "the failure frame").data, `"subscriptionFailed":true`, "a watch whose first read fails")
+	testutil.WaitClosed(t, events, "the second watch to end")
 }
 
 // --- Logs ---
@@ -3510,9 +3338,9 @@ func TestSandboxExecutableRemoveWorksWithNoSandbox(t *testing.T) {
 type fakeLogs struct {
 	page    logs.FetchResponse
 	refused error
-	stream  *cluster.Stream[logs.FollowFrame]
+	stream  *cluster.Stream[logs.TailFrame]
 	fetched logs.FetchRequest
-	follow  logs.FollowRequest
+	follow  logs.TailRequest
 }
 
 func (f *fakeLogs) Fetch(_ context.Context, _ cluster.ClusterID, q logs.FetchRequest) (logs.FetchResponse, error) {
@@ -3520,12 +3348,12 @@ func (f *fakeLogs) Fetch(_ context.Context, _ cluster.ClusterID, q logs.FetchReq
 	return f.page, f.refused
 }
 
-func (f *fakeLogs) Follow(_ context.Context, _ cluster.ClusterID, q logs.FollowRequest) (logs.FollowResponse, error) {
+func (f *fakeLogs) TailFromCursor(_ context.Context, _ cluster.ClusterID, q logs.TailRequest) (logs.TailResponse, error) {
 	f.follow = q
 	if f.refused != nil {
-		return logs.FollowResponse{}, f.refused
+		return logs.TailResponse{}, f.refused
 	}
-	return logs.FollowResponse{Request: q, Frames: f.stream}, nil
+	return logs.TailResponse{Request: q, Frames: f.stream}, nil
 }
 
 // logsScope is a scope's input as the client sends it.
@@ -3636,112 +3464,140 @@ func TestLogsFetchReadsAnEmptyScopeAsNone(t *testing.T) {
 	}
 }
 
-// logsFollow passes its request through, then streams a line, a notice and the
+// logsTail passes its request through, then streams a line, a notice and the
 // frame that ends it with its code, each bound by its type.
-func TestLogsFollowStreamsUntilItEnds(t *testing.T) {
+func TestLogsTailStreamsUntilItEnds(t *testing.T) {
 	stamp := time.Date(2026, 10, 8, 10, 0, 0, 0, time.UTC)
 	release := make(chan struct{})
-	fake := &fakeLogs{stream: cluster.NewStream(t.Context(), func(ctx context.Context, out chan<- logs.FollowFrame) error {
-		out <- logs.FollowFrame{Record: logsLine(stamp)}
-		out <- logs.FollowFrame{Notice: &logs.Notice{Code: logsrefusal.CodeStreamSkipped, Message: "prod/web-2/app: forbidden"}}
+	fake := &fakeLogs{stream: cluster.NewStream(t.Context(), func(ctx context.Context, out chan<- logs.TailFrame) error {
+		out <- logs.TailFrame{Record: logsLine(stamp)}
+		out <- logs.TailFrame{Notice: &logs.Notice{Code: logsrefusal.CodeStreamSkipped, Message: "prod/web-2/app: forbidden"}}
 		<-release
 		ended := logsrefusal.New(logsrefusal.CodeFinished, "every container of this view has stopped")
-		out <- logs.FollowFrame{Ended: &ended}
+		out <- logs.TailFrame{Ended: &ended}
 		return nil
 	})}
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Logs: fake}))
 	defer srv.Close()
 
-	resp, events := chatFrames(t, srv, `subscription { logsFollow(id: "7", request: {cursor: "c", seen: ["line-a"], maxMessageBytes: 100}) {
+	resp, events := chatFrames(t, srv, `subscription { logsTail(id: "7", request: {cursor: "c", seen: ["line-a"], maxMessageBytes: 100}) {
 		type record { message truncatedBytes stream { pod } } notice { code message } ended { code message } } }`)
 	defer resp.Body.Close()
 
 	line := testutil.Recv(t, events, "the line").data
 	assert.Contains(t, line, `"type":"Line","record":{"message":"hello","truncatedBytes":3,"stream":{"pod":"web-1"}},"notice":null,"ended":null`)
 	cursor := "c"
-	assert.Equal(t, logs.FollowRequest{Cursor: &cursor, Seen: []string{"line-a"}, MaxMessageBytes: 100}, fake.follow)
+	assert.Equal(t, logs.TailRequest{Cursor: &cursor, Seen: []string{"line-a"}, MaxMessageBytes: 100}, fake.follow)
 	assert.Contains(t, testutil.Recv(t, events, "the notice").data, `"type":"Notice","record":null,"notice":{"code":"stream-skipped","message":"prod/web-2/app: forbidden"},"ended":null`)
 	close(release)
 	ev := testutil.Recv(t, events, "the end")
 	assert.Contains(t, ev.data, `"type":"Ended","record":null,"notice":null,"ended":{"code":"finished","message":"every container of this view has stopped"}`)
-	assert.NotContains(t, ev.data, `"watchFailed"`)
+	assert.NotContains(t, ev.data, `"subscriptionFailed"`)
 }
 
-// A follow whose Err is set ends with the reason under the watchFailed extension.
-func TestLogsFollowReportsItsFailure(t *testing.T) {
-	fake := &fakeLogs{stream: cluster.NewStream(t.Context(), func(context.Context, chan<- logs.FollowFrame) error {
+// A tail whose Err is set ends with the reason under the subscriptionFailed extension.
+func TestLogsTailReportsItsFailure(t *testing.T) {
+	fake := &fakeLogs{stream: cluster.NewStream(t.Context(), func(context.Context, chan<- logs.TailFrame) error {
 		return errors.New("db closed")
 	})}
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Logs: fake}))
 	defer srv.Close()
 
-	resp, events := chatFrames(t, srv, `subscription { logsFollow(id: "7", request: {scope: `+logsScope+`}) { type } }`)
+	resp, events := chatFrames(t, srv, `subscription { logsTail(id: "7", request: {scope: `+logsScope+`}) { type } }`)
 	defer resp.Body.Close()
 
-	assert.Contains(t, testutil.Recv(t, events, "the failure frame").data, `"watchFailed":true`)
+	assert.Contains(t, testutil.Recv(t, events, "the failure frame").data, `"subscriptionFailed":true`)
 }
 
-// A follow the service refuses at the subscribe carries the refusal's rule, as a
+// A tail the service refuses at the subscribe carries the refusal's rule, as a
 // fetch's does.
-func TestLogsFollowCarriesARefusal(t *testing.T) {
+func TestLogsTailCarriesARefusal(t *testing.T) {
 	fake := &fakeLogs{refused: logsrefusal.New(logsrefusal.CodeCursorInvalid, "read again without the cursor")}
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{Logs: fake}))
 	defer srv.Close()
 
-	resp, events := chatFrames(t, srv, `subscription { logsFollow(id: "7", request: {scope: `+logsScope+`}) { type } }`)
+	resp, events := chatFrames(t, srv, `subscription { logsTail(id: "7", request: {scope: `+logsScope+`}) { type } }`)
 	defer resp.Body.Close()
 
 	ev := testutil.Recv(t, events, "the refusal").data
 	assert.Contains(t, ev, `"rule":"cursor-invalid"`)
-	assert.NotContains(t, ev, `"watchFailed"`)
+	assert.NotContains(t, ev, `"subscriptionFailed"`)
 }
 
-// newCloudServer is a resolver over a fresh settings file whose build has the
-// cloud platforms targets.
-func newCloudServer(t *testing.T, targets ...permissions.Target) (*httptest.Server, *settings.Store) {
+// newCloudServer is a resolver over a fresh app.db whose
+// build has the cloud platforms targets.
+func newCloudServer(t *testing.T, targets ...permissions.Target) (*httptest.Server, *settings.Store, *appdb.DB) {
 	t.Helper()
-	cfg, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	db := appdbtest.Open(t)
+	cfg, err := settings.Open(db)
 	require.NoError(t, err)
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{
-		ClusterSvc: newFakeClusterService(clusterFixtures()), Settings: settings.NewService(cfg, nil, nil, ""), CloudTargets: targets,
+		ClusterSvc: newFakeClusterService(clusterFixtures()), Settings: settings.NewService(cfg, nil, nil, nil, ""), CloudTargets: targets,
 	}))
 	t.Cleanup(srv.Close)
-	return srv, cfg
+	return srv, cfg, db
+}
+
+// switches is cfg's cloud platform switches.
+func switches(t *testing.T, cfg *settings.Store) settings.CloudPlatformSwitches {
+	t.Helper()
+	sw, err := cfg.CloudPlatformSwitches(t.Context())
+	require.NoError(t, err)
+	return sw
 }
 
 // sandboxCloudAccess lists only the cloud platforms the build has, each on
 // until turned off; sandboxCloudAccessSet writes its cloud platform's field and
 // answers the list.
 func TestSandboxCloudAccessListsTheBuildsCloudPlatforms(t *testing.T) {
-	srv, cfg := newCloudServer(t, permissions.AWS, permissions.GCP)
-	data := mutate(t, srv, `{ sandboxCloudAccess { target on } }`)
+	srv, cfg, _ := newCloudServer(t, permissions.AWS, permissions.GCP)
+	data := mutate(t, srv, `{ sandboxCloudAccessGet { target on } }`)
 	assert.Equal(t, []any{
 		map[string]any{"target": "AWS", "on": true},
 		map[string]any{"target": "GCP", "on": true},
-	}, data["sandboxCloudAccess"])
+	}, data["sandboxCloudAccessGet"])
 
 	data = mutate(t, srv, `mutation { sandboxCloudAccessSet(target: GCP, on: false) { target on } }`)
 	assert.Equal(t, []any{
 		map[string]any{"target": "AWS", "on": true},
 		map[string]any{"target": "GCP", "on": false},
 	}, data["sandboxCloudAccessSet"])
-	assert.False(t, cfg.CloudOn(permissions.GCP))
-	assert.True(t, cfg.CloudOn(permissions.AWS))
+	assert.False(t, switches(t, cfg).GCP)
+	assert.True(t, switches(t, cfg).AWS)
 
-	empty, _ := newCloudServer(t)
-	assert.Equal(t, []any{}, mutate(t, empty, `{ sandboxCloudAccess { target on } }`)["sandboxCloudAccess"])
+	empty, _, _ := newCloudServer(t)
+	assert.Equal(t, []any{}, mutate(t, empty, `{ sandboxCloudAccessGet { target on } }`)["sandboxCloudAccessGet"])
 }
 
 // The cluster has no switch, and a cloud platform the build lacks has none
 // either.
 func TestSandboxCloudAccessSetRefusesWhatHasNoSwitch(t *testing.T) {
-	srv, cfg := newCloudServer(t, permissions.AWS)
-	for _, target := range []string{"Cluster", "GitHub"} {
+	srv, cfg, _ := newCloudServer(t, permissions.AWS)
+	for _, target := range []string{"Kubernetes", "GitHub"} {
 		message, code := refusalOf(t, srv, `mutation { sandboxCloudAccessSet(target: `+target+`, on: false) { target } }`)
 		assert.Equal(t, "KSTACK_VALIDATION_ERROR", code, target)
 		assert.Equal(t, "This build has no switch for that target.", message, target)
 	}
-	assert.True(t, cfg.CloudOn(permissions.GitHub), "nothing was written")
+	assert.True(t, switches(t, cfg).GitHub, "nothing was written")
+}
+
+// A read of the switches that fails is the query's error and the mutation's,
+// never a list of switches that are off.
+func TestSandboxCloudAccessAnswersAFailedRead(t *testing.T) {
+	srv, _, db := newCloudServer(t, permissions.AWS)
+	_, err := db.Write.Exec(`DROP TABLE settings`)
+	require.NoError(t, err)
+	for _, q := range []string{`{ sandboxCloudAccessGet { target on } }`, `mutation { sandboxCloudAccessSet(target: AWS, on: false) { target on } }`} {
+		body, _ := json.Marshal(map[string]string{"query": q})
+		var resp struct {
+			Data   map[string]any
+			Errors []struct{ Message string }
+		}
+		raw := postGQL(t, srv.URL, string(body))
+		require.NoError(t, json.Unmarshal(raw, &resp), "%s", raw)
+		assert.Len(t, resp.Errors, 1, q)
+		assert.Nil(t, resp.Data, q)
+	}
 }
 
 // newToolServer is a server listing three tools, one always on, over a fresh
@@ -3776,18 +3632,18 @@ func disabledTools(t *testing.T, settings *toolsettings.Service) []string {
 	return off
 }
 
-// toolSettings lists every tool with its setting, on until turned off;
+// toolSettingsStateWatch lists every tool with its setting, on until turned off;
 // toolSettingSet writes the setting and answers the list.
 func TestToolSettingsListsEveryToolWithItsSetting(t *testing.T) {
 	srv, settings := newToolServer(t)
-	data := mutate(t, srv, `{ toolSettings { name label group description enabled alwaysOn } }`)
+	listed := firstFrame(t, srv.URL, `subscription { toolSettingsStateWatch { name label group description enabled alwaysOn } }`)["toolSettingsStateWatch"]
 	assert.Equal(t, []any{
 		map[string]any{"name": "Bash", "label": "Bash", "group": "Commands", "description": "Run shell commands.", "enabled": true, "alwaysOn": false},
 		map[string]any{"name": "TaskStop", "label": "TaskStop", "group": "Commands", "description": "Stop a task.", "enabled": true, "alwaysOn": true},
 		map[string]any{"name": "web_search", "label": "WebSearch", "group": "Web", "description": "Search the web.", "enabled": true, "alwaysOn": false},
-	}, data["toolSettings"])
+	}, listed)
 
-	data = mutate(t, srv, `mutation { toolSettingSet(name: "web_search", enabled: false) { name enabled } }`)
+	data := mutate(t, srv, `mutation { toolSettingSet(name: "web_search", enabled: false) { name enabled } }`)
 	assert.Equal(t, []any{
 		map[string]any{"name": "Bash", "enabled": true},
 		map[string]any{"name": "TaskStop", "enabled": true},
@@ -3796,11 +3652,11 @@ func TestToolSettingsListsEveryToolWithItsSetting(t *testing.T) {
 	assert.Equal(t, []string{"web_search"}, disabledTools(t, settings))
 }
 
-// toolSettingsWatch sends the current list on subscribe, then the list after
+// toolSettingsStateWatch sends the current list on subscribe, then the list after
 // each change.
-func TestToolSettingsWatchIsAGauge(t *testing.T) {
+func TestToolSettingsStateWatchSendsTheWholeValue(t *testing.T) {
 	srv, _ := newToolServer(t)
-	resp := openSSESubscription(t, srv.URL, "", `subscription { toolSettingsWatch { name enabled } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { toolSettingsStateWatch { name enabled } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `[{"name":"Bash","enabled":true},{"name":"TaskStop","enabled":true},{"name":"web_search","enabled":true}]`)
@@ -3827,14 +3683,12 @@ func TestToolSettingSetRefusesToTurnOffAnAlwaysOnTool(t *testing.T) {
 	assert.Empty(t, disabledTools(t, settings))
 }
 
-// A setting that cannot be read or written reaches the caller as an error.
+// A setting that cannot be written reaches the caller as an error.
 func TestToolSettingsReportAStoreItCannotReach(t *testing.T) {
 	srv, settings := newToolServer(t)
 	require.NoError(t, settings.Close())
-	for _, q := range []string{`{ toolSettings { name } }`, `mutation { toolSettingSet(name: "Bash", enabled: false) { name } }`} {
-		message, _ := refusalOf(t, srv, q)
-		assert.NotEmpty(t, message, q)
-	}
+	message, _ := refusalOf(t, srv, `mutation { toolSettingSet(name: "Bash", enabled: false) { name } }`)
+	assert.NotEmpty(t, message)
 }
 
 // fakeChatGPT is the ChatGPT connector as the wire sees it: a state the test
@@ -3862,7 +3716,7 @@ func (f *fakeChatGPT) State() connectors.State {
 	return f.state
 }
 
-func (f *fakeChatGPT) Subscribe() (<-chan connectors.State, func()) {
+func (f *fakeChatGPT) WatchState() (<-chan connectors.State, func()) {
 	rx := f.hub.Receiver()
 	return rx.Chan(), rx.Close
 }
@@ -3919,32 +3773,29 @@ func TestChatGPTConnectionProjectsTheState(t *testing.T) {
 	var opened []string
 	srv := chatGPTServer(t, f, &opened)
 
-	data, errs := mutation(t, srv.URL, `query { chatGPTConnection { `+chatGPTFields+` } }`)
-	require.Empty(t, errs)
+	data := firstFrame(t, srv.URL, `subscription { chatGPTConnectionStateWatch { `+chatGPTFields+` } }`)
 	assert.Equal(t, map[string]any{
 		"phase": "Connected", "email": "ada@example.com", "failure": nil, "registered": true, "revocationUnconfirmed": false,
-	}, data["chatGPTConnection"])
+	}, data["chatGPTConnectionStateWatch"])
 
 	f.publish(connectors.State{Phase: connectors.Connected})
-	data, errs = mutation(t, srv.URL, `query { chatGPTConnection { email } }`)
-	require.Empty(t, errs)
-	assert.Equal(t, map[string]any{"email": nil}, data["chatGPTConnection"], "no email is null, never empty")
+	data = firstFrame(t, srv.URL, `subscription { chatGPTConnectionStateWatch { email } }`)
+	assert.Equal(t, map[string]any{"email": nil}, data["chatGPTConnectionStateWatch"], "no email is null, never empty")
 
 	f.publish(connectors.State{Phase: connectors.Failed, Email: "ada@example.com", Failure: connectors.SessionEnded, RevocationUnconfirmed: true})
-	data, errs = mutation(t, srv.URL, `query { chatGPTConnection { `+chatGPTFields+` } }`)
-	require.Empty(t, errs)
+	data = firstFrame(t, srv.URL, `subscription { chatGPTConnectionStateWatch { `+chatGPTFields+` } }`)
 	assert.Equal(t, map[string]any{
 		"phase": "Failed", "email": nil, "failure": "SessionEnded", "registered": false, "revocationUnconfirmed": true,
-	}, data["chatGPTConnection"])
+	}, data["chatGPTConnectionStateWatch"])
 }
 
-// The watch is a gauge: the current state, then each change.
-func TestChatGPTConnectionWatchIsAGauge(t *testing.T) {
+// A state watch: the current state, then each change.
+func TestChatGPTConnectionStateWatchSendsTheWholeValue(t *testing.T) {
 	f := newFakeChatGPT(connectors.State{Phase: connectors.SignedOut})
 	var opened []string
 	srv := chatGPTServer(t, f, &opened)
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { chatGPTConnectionWatch { phase } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { chatGPTConnectionStateWatch { phase } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `"phase":"SignedOut"`)
@@ -4018,23 +3869,21 @@ func TestGoogleConnectionProjectsTheState(t *testing.T) {
 		},
 	} {
 		f.publish(c.st)
-		data, errs := mutation(t, srv.URL, `query { googleConnection { `+googleFields+` } }`)
-		require.Empty(t, errs)
-		assert.Equal(t, c.want, data["googleConnection"], c.st)
+		data := firstFrame(t, srv.URL, `subscription { googleConnectionStateWatch { `+googleFields+` } }`)
+		assert.Equal(t, c.want, data["googleConnectionStateWatch"], c.st)
 	}
 
 	none := googleServer(t, fakeGoogle{newFakeChatGPT(connectors.State{Phase: connectors.SignedOut}), ""})
-	data, errs := mutation(t, none.URL, `query { googleConnection { project } }`)
-	require.Empty(t, errs)
-	assert.Equal(t, map[string]any{"project": nil}, data["googleConnection"], "no project is null, never empty")
+	data := firstFrame(t, none.URL, `subscription { googleConnectionStateWatch { project } }`)
+	assert.Equal(t, map[string]any{"project": nil}, data["googleConnectionStateWatch"], "no project is null, never empty")
 }
 
-// The watch is a gauge: the current state, then each change.
-func TestGoogleConnectionWatchIsAGauge(t *testing.T) {
+// A state watch: the current state, then each change.
+func TestGoogleConnectionStateWatchSendsTheWholeValue(t *testing.T) {
 	f := fakeGoogle{newFakeChatGPT(connectors.State{Phase: connectors.SignedOut}), "my-project"}
 	srv := googleServer(t, f)
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { googleConnectionWatch { phase project } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { googleConnectionStateWatch { phase project } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `"phase":"SignedOut"`)
@@ -4070,17 +3919,17 @@ func TestGoogleMutations(t *testing.T) {
 	assert.Equal(t, "KSTACK_VALIDATION_ERROR", errs[0].Extensions["code"])
 }
 
-// modelsWatch is a gauge of the catalog: the models now, then the list after a
+// modelsStateWatch is a state watch of the catalog: the models now, then the list after a
 // provider's catalog changes.
-func TestModelsWatchFollowsTheCatalog(t *testing.T) {
+func TestModelsStateWatchFollowsTheCatalog(t *testing.T) {
 	svc := llm.New(llm.Provider{ID: "chatgpt", Label: "ChatGPT plan", Dialect: llm.DialectResponses})
 	srv := httptest.NewServer(graph.NewServer(context.Background(), &graph.Resolver{LLMSvc: svc}))
 	defer srv.Close()
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { modelsWatch { id provider { id label } } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { modelsStateWatch { id provider { id label } } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
-	assert.Contains(t, nextSSE(t, events).data, `"modelsWatch":[]`)
+	assert.Contains(t, nextSSE(t, events).data, `"modelsStateWatch":[]`)
 
 	svc.SetCatalog("chatgpt", []llm.Model{{ID: "gpt-6.1-sol"}})
 
@@ -4127,7 +3976,7 @@ func (f *fakeOpenRouter) State() connectors.State {
 	return f.state
 }
 
-func (f *fakeOpenRouter) Subscribe() (<-chan connectors.State, func()) {
+func (f *fakeOpenRouter) WatchState() (<-chan connectors.State, func()) {
 	rx := f.hub.Receiver()
 	return rx.Chan(), rx.Close
 }
@@ -4176,31 +4025,29 @@ func TestOpenRouterConnectionProjectsTheState(t *testing.T) {
 	f := newFakeOpenRouter(connectors.State{Phase: connectors.Connected, Failure: connectors.Refused, Session: 3})
 	srv := openRouterServer(t, f, func(string) error { return nil })
 
-	data, errs := mutation(t, srv.URL, `query { openRouterConnection { phase failure } }`)
-	require.Empty(t, errs)
-	assert.Equal(t, map[string]any{"phase": "Connected", "failure": nil}, data["openRouterConnection"])
+	data := firstFrame(t, srv.URL, `subscription { openRouterConnectionStateWatch { phase failure } }`)
+	assert.Equal(t, map[string]any{"phase": "Connected", "failure": nil}, data["openRouterConnectionStateWatch"])
 
 	for _, st := range []connectors.State{
 		{Phase: connectors.Failed, Failure: connectors.NotDeleted},
 		{Phase: connectors.Failed, Failure: connectors.KeyRejected},
 	} {
 		f.publish(st)
-		data, errs = mutation(t, srv.URL, `query { openRouterConnection { phase failure } }`)
-		require.Empty(t, errs)
+		data = firstFrame(t, srv.URL, `subscription { openRouterConnectionStateWatch { phase failure } }`)
 		var failure any
 		if st.Failure != "" {
 			failure = string(st.Failure)
 		}
-		assert.Equal(t, map[string]any{"phase": string(st.Phase), "failure": failure}, data["openRouterConnection"])
+		assert.Equal(t, map[string]any{"phase": string(st.Phase), "failure": failure}, data["openRouterConnectionStateWatch"])
 	}
 }
 
-// The watch is a gauge: the current state, then each change.
-func TestOpenRouterConnectionWatchIsAGauge(t *testing.T) {
+// A state watch: the current state, then each change.
+func TestOpenRouterConnectionStateWatchSendsTheWholeValue(t *testing.T) {
 	f := newFakeOpenRouter(connectors.State{Phase: connectors.SignedOut})
 	srv := openRouterServer(t, f, func(string) error { return nil })
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { openRouterConnectionWatch { phase } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { openRouterConnectionStateWatch { phase } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `"phase":"SignedOut"`)
@@ -4264,22 +4111,20 @@ func TestAWSConnectionProjectsTheState(t *testing.T) {
 	f := newFakeOpenRouter(connectors.State{Phase: connectors.Connected, Subject: arn, Failure: connectors.Refused})
 	srv := awsServer(t, f)
 
-	data, errs := mutation(t, srv.URL, `query { awsConnection { phase arn failure } }`)
-	require.Empty(t, errs)
-	assert.Equal(t, map[string]any{"phase": "Connected", "arn": arn, "failure": nil}, data["awsConnection"])
+	data := firstFrame(t, srv.URL, `subscription { awsConnectionStateWatch { phase arn failure } }`)
+	assert.Equal(t, map[string]any{"phase": "Connected", "arn": arn, "failure": nil}, data["awsConnectionStateWatch"])
 
 	f.publish(connectors.State{Phase: connectors.Failed, Failure: connectors.SessionEnded, Subject: arn})
-	data, errs = mutation(t, srv.URL, `query { awsConnection { phase arn failure } }`)
-	require.Empty(t, errs)
-	assert.Equal(t, map[string]any{"phase": "Failed", "arn": nil, "failure": "SessionEnded"}, data["awsConnection"])
+	data = firstFrame(t, srv.URL, `subscription { awsConnectionStateWatch { phase arn failure } }`)
+	assert.Equal(t, map[string]any{"phase": "Failed", "arn": nil, "failure": "SessionEnded"}, data["awsConnectionStateWatch"])
 }
 
-// The watch is a gauge: the current state, then each change.
-func TestAWSConnectionWatchIsAGauge(t *testing.T) {
+// A state watch: the current state, then each change.
+func TestAWSConnectionStateWatchSendsTheWholeValue(t *testing.T) {
 	f := newFakeOpenRouter(connectors.State{Phase: connectors.SignedOut})
 	srv := awsServer(t, f)
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { awsConnectionWatch { phase } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { awsConnectionStateWatch { phase } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `"phase":"SignedOut"`)
@@ -4338,7 +4183,7 @@ func gitHubServer(t *testing.T, f *fakeGitHub, open func(string) error) *httptes
 func TestGitHubConnectionProjectsTheState(t *testing.T) {
 	f := newFakeOpenRouter(connectors.State{Phase: connectors.Connected, Name: "octocat", UserCode: "WDJB-MJHT", Failure: connectors.Refused})
 	srv := gitHubServer(t, f, func(string) error { return nil })
-	const query = `query { gitHubConnection { phase login userCode failure } }`
+	const query = `subscription { gitHubConnectionStateWatch { phase login userCode failure } }`
 
 	for _, c := range []struct {
 		st   connectors.State
@@ -4356,18 +4201,17 @@ func TestGitHubConnectionProjectsTheState(t *testing.T) {
 		},
 	} {
 		f.publish(c.st)
-		data, errs := mutation(t, srv.URL, query)
-		require.Empty(t, errs)
-		assert.Equal(t, c.want, data["gitHubConnection"], c.st)
+		data := firstFrame(t, srv.URL, query)
+		assert.Equal(t, c.want, data["gitHubConnectionStateWatch"], c.st)
 	}
 }
 
-// The watch is a gauge: the current state, then each change.
-func TestGitHubConnectionWatchIsAGauge(t *testing.T) {
+// A state watch: the current state, then each change.
+func TestGitHubConnectionStateWatchSendsTheWholeValue(t *testing.T) {
 	f := newFakeOpenRouter(connectors.State{Phase: connectors.SignedOut})
 	srv := gitHubServer(t, f, func(string) error { return nil })
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { gitHubConnectionWatch { phase userCode } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { gitHubConnectionStateWatch { phase userCode } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `"phase":"SignedOut"`)
@@ -4454,15 +4298,13 @@ func TestEveryConnectorValueIsOnTheWire(t *testing.T) {
 
 	for _, p := range phases {
 		f.publish(connectors.State{Phase: connectors.Phase(p)})
-		data, errs := mutation(t, srv.URL, `query { openRouterConnection { phase } }`)
-		require.Empty(t, errs, p)
-		assert.Equal(t, map[string]any{"phase": p}, data["openRouterConnection"], p)
+		data := firstFrame(t, srv.URL, `subscription { openRouterConnectionStateWatch { phase } }`)
+		assert.Equal(t, map[string]any{"phase": p}, data["openRouterConnectionStateWatch"], p)
 	}
 	for _, fl := range failures {
 		f.publish(connectors.State{Phase: connectors.Failed, Failure: connectors.Failure(fl)})
-		data, errs := mutation(t, srv.URL, `query { openRouterConnection { failure } }`)
-		require.Empty(t, errs, fl)
-		assert.Equal(t, map[string]any{"failure": fl}, data["openRouterConnection"], fl)
+		data := firstFrame(t, srv.URL, `subscription { openRouterConnectionStateWatch { failure } }`)
+		assert.Equal(t, map[string]any{"failure": fl}, data["openRouterConnectionStateWatch"], fl)
 	}
 }
 
@@ -4521,14 +4363,13 @@ func startProviderCredentialsServer(t *testing.T, k *oskeyringtest.Keyring) (*ht
 	return srv, keys
 }
 
-// The query lists every provider with where its credential comes from, and no
+// The state watch lists every provider with where its credential comes from, and no
 // key. One that takes no key has no key variable.
 func TestProviderCredentialsProjectTheState(t *testing.T) {
 	srv, _ := providerCredentialsServer(t, oskeyringtest.New())
 
-	data, errs := mutation(t, srv.URL, `query { providerCredentials { id label keyVariable source hasEnvironmentKey hasSavedKey failure } }`)
-	require.Empty(t, errs)
-	rows := data["providerCredentials"].([]any)
+	data := firstFrame(t, srv.URL, `subscription { providerCredentialsStateWatch { id label keyVariable source hasEnvironmentKey hasSavedKey failure } }`)
+	rows := data["providerCredentialsStateWatch"].([]any)
 	require.Len(t, rows, len(catalog.Providers(nil, "")))
 	assert.Equal(t, map[string]any{
 		"id": "anthropic", "label": "Anthropic", "keyVariable": "ANTHROPIC_API_KEY",
@@ -4540,13 +4381,13 @@ func TestProviderCredentialsProjectTheState(t *testing.T) {
 	}, rows[len(rows)-1])
 }
 
-// A save and a delete drive the service; the watch is a gauge that follows
+// A save and a delete drive the service; the state watch sends
 // each change.
 func TestProviderKeyMutationsAndWatch(t *testing.T) {
 	const key = "gsk-wire-0123456789abcdef"
 	k := oskeyringtest.New()
 	srv, keys := providerCredentialsServer(t, k)
-	resp := openSSESubscription(t, srv.URL, "", `subscription { providerCredentialsWatch { id source hasSavedKey failure } }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { providerCredentialsStateWatch { id source hasSavedKey failure } }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Contains(t, nextSSE(t, events).data, `{"id":"groq","source":"None","hasSavedKey":false,"failure":null}`)
@@ -4560,7 +4401,7 @@ func TestProviderKeyMutationsAndWatch(t *testing.T) {
 	_, errs = mutation(t, srv.URL, `mutation { providerKeyDelete(providerID: "groq") }`)
 	require.Len(t, errs, 1)
 	assert.Equal(t, "KSTACK_PROVIDER_KEY_NOT_DELETED", errs[0].Extensions["code"])
-	// The delete publishes the cleared provider, then the failure; the gauge may send either first.
+	// The delete publishes the cleared provider, then the failure; the state watch may send either first.
 	event := nextSSE(t, events)
 	for !strings.Contains(event.data, `"NotDeleted"`) {
 		event = nextSSE(t, events)
@@ -4602,9 +4443,8 @@ func TestProviderKeysWhileRestoring(t *testing.T) {
 	t.Cleanup(k.Hold(oskeyringtest.Get))
 	srv, _ := startProviderCredentialsServer(t, k)
 
-	data, errs := mutation(t, srv.URL, `query { providerCredentials { id source hasEnvironmentKey hasSavedKey } }`)
-	require.Empty(t, errs)
-	assert.Contains(t, data["providerCredentials"], map[string]any{"id": "anthropic", "source": "Restoring", "hasEnvironmentKey": true, "hasSavedKey": false})
+	data := firstFrame(t, srv.URL, `subscription { providerCredentialsStateWatch { id source hasEnvironmentKey hasSavedKey } }`)
+	assert.Contains(t, data["providerCredentialsStateWatch"], map[string]any{"id": "anthropic", "source": "Restoring", "hasEnvironmentKey": true, "hasSavedKey": false})
 	for _, op := range []string{
 		`mutation { providerKeySave(providerID: "groq", key: "key-0123456789abcdef") }`,
 		`mutation { providerKeyDelete(providerID: "groq") }`,
@@ -4631,7 +4471,9 @@ func TestProviderKeySaveReturnsAndLogsNoKey(t *testing.T) {
 		bodies = append(bodies, string(postGQL(t, srv.URL, `{"query":"mutation { providerKeySave(providerID: \"groq\", key: \"`+key+`\") }"}`)))
 		k.FailSet = errors.New("locked")
 	}
-	bodies = append(bodies, string(postGQL(t, srv.URL, `{"query":"{ providerCredentials { id source hasSavedKey } }"}`)))
+	data := firstFrame(t, srv.URL, `subscription { providerCredentialsStateWatch { id source hasSavedKey } }`)
+	watched, _ := json.Marshal(data)
+	bodies = append(bodies, string(watched))
 	for _, key := range []string{saved, refused} {
 		for _, body := range bodies {
 			assert.NotContains(t, body, key)
@@ -4662,8 +4504,8 @@ func envVarServer(t *testing.T) (*httptest.Server, *appdb.DB) {
 func TestEnvVarMutationsAnswerTheirScopesList(t *testing.T) {
 	srv, _ := envVarServer(t)
 
-	data, _ := mutation(t, srv.URL, `{ envVars { name } }`)
-	assert.Equal(t, []any{}, data["envVars"])
+	data, _ := mutation(t, srv.URL, `{ envVarsGet { name } }`)
+	assert.Equal(t, []any{}, data["envVarsGet"])
 
 	mutation(t, srv.URL, `mutation { envVarSet(name: "HELM_NAMESPACE", value: "apps", target: Both) { name } }`)
 	data, _ = mutation(t, srv.URL, `mutation { envVarSet(name: "AWS_PROFILE", value: "dev", target: Outside) { clusterID name value target refusal } }`)
@@ -4675,8 +4517,8 @@ func TestEnvVarMutationsAnswerTheirScopesList(t *testing.T) {
 	data, _ = mutation(t, srv.URL, `mutation { envVarSet(clusterID: "prod", name: "HELM_NAMESPACE", value: "prod-apps", target: Sandbox) { clusterID name value target } }`)
 	prod := []any{map[string]any{"clusterID": "prod", "name": "HELM_NAMESPACE", "value": "prod-apps", "target": "Sandbox"}}
 	assert.Equal(t, prod, data["envVarSet"])
-	data, _ = mutation(t, srv.URL, `{ envVars(clusterID: "prod") { clusterID name value target } }`)
-	assert.Equal(t, prod, data["envVars"])
+	data, _ = mutation(t, srv.URL, `{ envVarsGet(clusterID: "prod") { clusterID name value target } }`)
+	assert.Equal(t, prod, data["envVarsGet"])
 
 	data, _ = mutation(t, srv.URL, `mutation { envVarRemove(name: "HELM_NAMESPACE") { name } }`)
 	assert.Equal(t, []any{map[string]any{"name": "AWS_PROFILE"}}, data["envVarRemove"])
@@ -4696,8 +4538,8 @@ func TestEnvVarMutationsAnswerTheirScopesList(t *testing.T) {
 		assert.Equal(t, want[0], code, query)
 		assert.Equal(t, want[1], got, query)
 	}
-	data, _ = mutation(t, srv.URL, `{ envVars { name target } }`)
-	assert.Equal(t, []any{map[string]any{"name": "AWS_PROFILE", "target": "Outside"}}, data["envVars"], "a refusal writes nothing")
+	data, _ = mutation(t, srv.URL, `{ envVarsGet { name target } }`)
+	assert.Equal(t, []any{map[string]any{"name": "AWS_PROFILE", "target": "Outside"}}, data["envVarsGet"], "a refusal writes nothing")
 }
 
 // A stored row the check refuses is listed with its reason, and removed like
@@ -4707,8 +4549,8 @@ func TestARefusedVariableIsListedWithItsReason(t *testing.T) {
 	_, err := db.Write.Exec(`INSERT INTO env_vars (id, name, value, target, created_at, updated_at) VALUES (?, 'PATH', '/evil', 'both', 0, 0)`, appdb.NewID())
 	require.NoError(t, err)
 
-	data, _ := mutation(t, srv.URL, `{ envVars { name value refusal } }`)
-	assert.Equal(t, []any{map[string]any{"name": "PATH", "value": "/evil", "refusal": "Kstack sets PATH itself."}}, data["envVars"])
+	data, _ := mutation(t, srv.URL, `{ envVarsGet { name value refusal } }`)
+	assert.Equal(t, []any{map[string]any{"name": "PATH", "value": "/evil", "refusal": "Kstack sets PATH itself."}}, data["envVarsGet"])
 
 	data, errs := mutation(t, srv.URL, `mutation { envVarRemove(name: "PATH") { name } }`)
 	assert.Empty(t, errs)
@@ -4720,13 +4562,13 @@ func TestEnvVarsOverAFailedStoreIsAnError(t *testing.T) {
 	srv, db := envVarServer(t)
 	require.NoError(t, db.Close())
 
-	data, errs := mutation(t, srv.URL, `{ envVars { name } }`)
+	data, errs := mutation(t, srv.URL, `{ envVarsGet { name } }`)
 	assert.NotEmpty(t, errs)
 	assert.Nil(t, data)
 }
 
 // fakeConsole records each command it is asked to start and answers err;
-// its hub is the console's gauge.
+// its hub is the console's state watch.
 type fakeConsole struct {
 	err     error
 	started []bash.ConsoleRequest
@@ -4749,7 +4591,7 @@ func (f *fakeConsole) StartConsoleCommand(req bash.ConsoleRequest) (int, error) 
 
 func (f *fakeConsole) StopConsoleCommand(number int) { f.stopped = append(f.stopped, number) }
 
-func (f *fakeConsole) WatchConsole() *watch.Receiver[*bash.ConsoleRun] { return f.hub.Receiver() }
+func (f *fakeConsole) WatchConsoleState() *watch.Receiver[*bash.ConsoleRun] { return f.hub.Receiver() }
 
 // sandboxConsoleServer is a server over console, nil for a machine with no
 // shell.
@@ -4762,13 +4604,13 @@ func sandboxConsoleServer(t *testing.T, console graph.SandboxConsole) *httptest.
 
 const sandboxConsoleFields = `{ run { number command clusterID network running output discarded exitCode notice durationMs } }`
 
-// consoleFrame is the next sandboxConsoleWatch frame on events.
+// consoleFrame is the next sandboxConsoleStateWatch frame on events.
 func consoleFrame(t *testing.T, events <-chan sseEvent) map[string]any {
 	t.Helper()
-	ev := testutil.Recv(t, events, "a sandboxConsoleWatch frame")
+	ev := testutil.Recv(t, events, "a sandboxConsoleStateWatch frame")
 	var payload struct {
 		Data struct {
-			Console map[string]any `json:"sandboxConsoleWatch"`
+			Console map[string]any `json:"sandboxConsoleStateWatch"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(ev.data), &payload), ev.data)
@@ -4834,17 +4676,17 @@ func TestSandboxConsoleWithNoShell(t *testing.T) {
 	require.Empty(t, errs)
 	assert.Equal(t, true, data["sandboxConsoleStop"])
 
-	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxConsoleWatch `+sandboxConsoleFields+` }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxConsoleStateWatch `+sandboxConsoleFields+` }`)
 	defer resp.Body.Close()
 	assert.Equal(t, map[string]any{"run": nil}, consoleFrame(t, sseEvents(t, resp)))
 }
 
 // The watch sends the console's last command as it stands, first null, and
 // ends with the console's feed.
-func TestSandboxConsoleWatchSendsTheLastCommand(t *testing.T) {
+func TestSandboxConsoleStateWatchSendsTheLastCommand(t *testing.T) {
 	console := newFakeConsole()
 	srv := sandboxConsoleServer(t, console)
-	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxConsoleWatch `+sandboxConsoleFields+` }`)
+	resp := openSSESubscription(t, srv.URL, "", `subscription { sandboxConsoleStateWatch `+sandboxConsoleFields+` }`)
 	defer resp.Body.Close()
 	events := sseEvents(t, resp)
 	assert.Equal(t, map[string]any{"run": nil}, consoleFrame(t, events))

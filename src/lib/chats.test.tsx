@@ -19,17 +19,21 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ChatCitation, ChatSandboxAction, ChatToolCall } from './chats';
 
-// Same seam as the cached-data hooks' suites: stand in for useWatchSubscription,
+// Same seam as the cached-data hooks' suites: stand in for useFoldedSubscription,
 // capture the reducer it was handed, and fold frames through it directly.
-const { useWatchSubscriptionMock } = vi.hoisted(() => ({ useWatchSubscriptionMock: vi.fn() }));
-vi.mock('@/lib/graphql/use-watch-subscription', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/graphql/use-watch-subscription')>()),
-  useWatchSubscription: useWatchSubscriptionMock,
+const { useFoldedSubscriptionMock } = vi.hoisted(() => ({ useFoldedSubscriptionMock: vi.fn() }));
+vi.mock('@/lib/graphql/use-folded-subscription', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/graphql/use-folded-subscription')>()),
+  useFoldedSubscription: useFoldedSubscriptionMock,
 }));
 
 const {
   actionKindLabel,
   chatModeOf,
+  chatTitleOf,
+  chatTitleHasLineBreak,
+  chatTitleTooLong,
+  normalizeChatTitle,
   grantOffered,
   noticesOf,
   queryResultOf,
@@ -55,7 +59,7 @@ function push(wrapper: string, ...frames: unknown[]) {
 }
 
 function render<T>(hook: () => T, connected = true) {
-  useWatchSubscriptionMock.mockImplementation((args, reduce, options) => {
+  useFoldedSubscriptionMock.mockImplementation((args, reduce, options) => {
     lastArgs = args;
     lastReducer = reduce;
     lastOptions = options;
@@ -78,7 +82,7 @@ describe('useChats', () => {
     createdAt: '2026-09-01T00:00:00Z',
     updatedAt,
   });
-  const pushChats = (...frames: { type: string; chat: unknown }[]) => push('chatsWatch', ...frames);
+  const pushChats = (...frames: { type: string; chat: unknown }[]) => push('chatCollectionWatch', ...frames);
   const renderChats = () => render(() => useChats());
 
   // The composer's sandbox button reads the chat's switch off the list, so every
@@ -106,6 +110,32 @@ describe('useChats', () => {
     rerender();
     expect(result.current.phase).toBe('live');
     expect(result.current.chats.map((c) => c.id)).toEqual(['a']);
+  });
+
+  // A reconnect masks the old connection's list until the replay's Bookmark.
+  it('holds the last synced list through a replay, taking each record as it lands', () => {
+    const { result, rerender } = renderChats();
+    pushChats(
+      { type: 'Added', chat: chat('a', '2026-09-01T10:00:00Z') },
+      { type: 'Added', chat: chat('b', '2026-09-01T09:00:00Z') },
+      { type: 'Bookmark', chat: null },
+    );
+    rerender();
+
+    acc = undefined;
+    rerender();
+    expect(result.current.phase).toBe('connecting');
+    expect(result.current.chats.map((c) => c.title)).toEqual(['chat a', 'chat b']);
+
+    pushChats({ type: 'Added', chat: { ...chat('b', '2026-09-01T11:00:00Z'), title: 'renamed' } });
+    rerender();
+    expect(result.current.chats.map((c) => c.title)).toEqual(['renamed', 'chat a']);
+
+    // The Bookmark says what the replay left out is gone.
+    pushChats({ type: 'Bookmark', chat: null });
+    rerender();
+    expect(result.current.phase).toBe('live');
+    expect(result.current.chats.map((c) => c.title)).toEqual(['renamed']);
   });
 
   it('sorts by updatedAt newest first, parsing the ISO wire value', () => {
@@ -193,7 +223,8 @@ describe('useChatMessages', () => {
     error: '',
     ...over,
   });
-  const pushMessages = (...frames: { type: string; message: unknown }[]) => push('chatMessagesWatch', ...frames);
+  const pushMessages = (...frames: { type: string; message: unknown }[]) =>
+    push('chatMessageCollectionWatch', ...frames);
   const renderMessages = () => render(() => useChatMessages('chat-1'));
 
   it('watches the chat it was given, on a connection of its own', () => {
@@ -264,7 +295,7 @@ describe('useChatMessages', () => {
   it("carries a message's tool calls off the frame", () => {
     const { result, rerender } = renderMessages();
     expect(print(lastArgs!.query!)).toMatch(
-      /toolCalls \{\s+id\s+name\s+actionKind\s+status\s+runsOn\s+action \{\s+description\s+command \{\s+text\s+cwd\s+background\s+sandboxed\s+network\s+env\s+\}\s+read \{\s+path\s+\}\s+write \{\s+path\s+content\s+\}\s+edit \{\s+path\s+oldString\s+newString\s+replaceAll\s+\}\s+search \{\s+query\s+\}\s+fetch \{\s+url\s+host\s+\}\s+memory \{\s+op\s+name\s+body\s+scope\s+\}\s+delegate \{\s+prompt\s+agentType\s+model\s+\}\s+kubeQuery \{\s+sql\s+limit\s+\}\s+logsView \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+anchor \{\s+kind\s+at\s+\}\s+pinToEnd\s+resolvedAt\s+\}\s+logsRead \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+since\s+until\s+before \{\s+lines\s+span\s+\}\s+after \{\s+lines\s+span\s+\}\s+pageFrom\s+resolvedAt\s+lines \{\s+timestamp\s+namespace\s+pod\s+container\s+previous\s+message\s+gap \{\s+after\s+before\s+\}\s+truncatedBytes\s+\}\s+olderMore\s+newerMore\s+notices \{\s+code\s+message\s+\}\s+viewAround \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+anchor \{\s+kind\s+at\s+\}\s+pinToEnd\s+resolvedAt\s+\}\s+\}\s+logsWatch \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+since\s+limit\s+maxBytes\s+maxMessageBytes\s+resolvedAt\s+until\s+\}\s+\}\s+agentCallID\s+approval \{\s+id\s+status\s+duration\s+\}\s+network\s+sandboxActions \{\s+approval \{\s+id\s+status\s+duration\s+\}\s+action \{\s+target\s+summary\s+class\s+context\s+namespace\s+verb\s+group\s+kind\s+grantable\s+commandRule\s+chatRule\s+\}\s+request \{\s+__typename\s+\.\.\. on ClusterWrite \{\s+method\s+path\s+subresource\s+contentType\s+body\s+dryRun\s+diff\s+diffCut\s+diffError\s+\}\s+\.\.\. on CloudRequest \{\s+host\s+method\s+path\s+contentType\s+body\s+unshown\s+details \{\s+label\s+value\s+\}\s+\}\s+\}\s+reason\s+\}\s+output\s+background \{\s+status\s+exitCode\s+report\s+matched \{\s+timestamp\s+namespace\s+pod\s+container\s+previous\s+message\s+gap \{\s+after\s+before\s+\}\s+truncatedBytes\s+\}\s+endedBecause\s+viewAround \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+anchor \{\s+kind\s+at\s+\}\s+pinToEnd\s+resolvedAt\s+\}\s+\}\s+\}/,
+      /toolCalls \{\s+id\s+name\s+actionKind\s+status\s+runsOn\s+action \{\s+description\s+command \{\s+text\s+cwd\s+background\s+sandboxed\s+network\s+env\s+\}\s+read \{\s+path\s+\}\s+write \{\s+path\s+content\s+\}\s+edit \{\s+path\s+oldString\s+newString\s+replaceAll\s+\}\s+search \{\s+query\s+\}\s+fetch \{\s+url\s+host\s+\}\s+memory \{\s+op\s+name\s+body\s+scope\s+\}\s+delegate \{\s+prompt\s+agentType\s+model\s+\}\s+kubeQuery \{\s+sql\s+limit\s+\}\s+logsView \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+anchor \{\s+kind\s+at\s+\}\s+pinToEnd\s+resolvedAt\s+\}\s+logsRead \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+since\s+until\s+before \{\s+lines\s+span\s+\}\s+after \{\s+lines\s+span\s+\}\s+pageFrom\s+resolvedAt\s+lines \{\s+timestamp\s+namespace\s+pod\s+container\s+previous\s+message\s+gap \{\s+after\s+before\s+\}\s+truncatedBytes\s+\}\s+olderMore\s+newerMore\s+notices \{\s+code\s+message\s+\}\s+viewAround \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+anchor \{\s+kind\s+at\s+\}\s+pinToEnd\s+resolvedAt\s+\}\s+\}\s+logsWatch \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+since\s+limit\s+maxBytes\s+maxMessageBytes\s+resolvedAt\s+until\s+\}\s+\}\s+agentCallID\s+approval \{\s+id\s+status\s+duration\s+\}\s+network\s+sandboxActions \{\s+approval \{\s+id\s+status\s+duration\s+\}\s+action \{\s+target\s+summary\s+accessLevel\s+principal\s+scope\s+accountName\s+service\s+operation\s+resource\s+name\s+once\s+grantable\s+commandRule\s+chatRule\s+\}\s+request \{\s+__typename\s+\.\.\. on ClusterWrite \{\s+method\s+path\s+subresource\s+contentType\s+body\s+dryRun\s+diff\s+diffCut\s+diffError\s+\}\s+\.\.\. on CloudRequest \{\s+host\s+method\s+path\s+contentType\s+body\s+unshown\s+details \{\s+label\s+value\s+\}\s+\}\s+\}\s+reason\s+\}\s+output\s+background \{\s+status\s+exitCode\s+report\s+matched \{\s+timestamp\s+namespace\s+pod\s+container\s+previous\s+message\s+gap \{\s+after\s+before\s+\}\s+truncatedBytes\s+\}\s+endedBecause\s+viewAround \{\s+sources \{\s+namespace\s+kind\s+name\s+containers\s+allContainers\s+previous\s+\}\s+filters \{\s+field\s+values\s+\}\s+grep\s+anchor \{\s+kind\s+at\s+\}\s+pinToEnd\s+resolvedAt\s+\}\s+\}\s+\}/,
     );
     expect(print(lastArgs!.query!)).toMatch(/citations \{\s+type\s+url\s+title\s+citedText\s+\}/);
     const call = {
@@ -307,6 +338,49 @@ describe('chatModeOf', () => {
   it('spells the app mode the way the wire does', () => {
     expect(chatModeOf('chat')).toBe('Chat');
     expect(chatModeOf('dashboard')).toBe('Dashboard');
+  });
+});
+
+describe('chatTitleOf', () => {
+  it('names a chat with no title, and leaves any other title as it is', () => {
+    expect(chatTitleOf('')).toBe('Untitled chat');
+    expect(chatTitleOf(' ')).toBe(' ');
+    expect(chatTitleOf('Why is checkout crashing?')).toBe('Why is checkout crashing?');
+  });
+});
+
+// The sidecar's `Rename` pins the same cases (`TestRenameTrimsAndCountsAsTheWebviewDoes`,
+// `TestRenameRefusesAnEmptyOverlongOrMultilineTitle`).
+describe('normalizeChatTitle, chatTitleTooLong and chatTitleHasLineBreak', () => {
+  it('trims what Go’s TrimSpace trims, and nothing else', () => {
+    expect(normalizeChatTitle(' \t\u0085\u00a0\u2028\u3000pods\n\u205f ')).toBe('pods');
+    // JavaScript's trim drops U+FEFF; Go's keeps it.
+    expect(normalizeChatTitle('\ufeffpods')).toBe('\ufeffpods');
+  });
+
+  // A regex would retry from every space of the run before the `b`.
+  it('reads a long paste in one pass from each end', () => {
+    const run = ' '.repeat(200_000);
+    expect(normalizeChatTitle(`a${run}b`)).toBe(`a${run}b`);
+    expect(normalizeChatTitle(`${run}a${run}`)).toBe('a');
+    expect(chatTitleTooLong(`${run}a${run}b`)).toBe(true);
+    expect(chatTitleTooLong('a'.repeat(1_000_000))).toBe(true);
+  });
+
+  it('counts code points of the trimmed title against 80', () => {
+    expect(chatTitleTooLong(`\u0085${'a'.repeat(80)}`)).toBe(false);
+    expect(chatTitleTooLong(`\ufeff${'a'.repeat(80)}`)).toBe(true);
+    expect(chatTitleTooLong('😀'.repeat(80))).toBe(false);
+    expect(chatTitleTooLong('😀'.repeat(81))).toBe(true);
+    expect(chatTitleTooLong('')).toBe(false);
+  });
+
+  it('finds a line break inside the trimmed title, of any of Unicode’s kinds', () => {
+    for (const lineBreak of '\n\v\f\r\u0085\u2028\u2029') {
+      expect(chatTitleHasLineBreak(`ops${lineBreak}west`)).toBe(true);
+      expect(chatTitleHasLineBreak(`ops west${lineBreak}`)).toBe(false);
+    }
+    expect(chatTitleHasLineBreak('ops\u2027west')).toBe(false);
   });
 });
 
@@ -659,14 +733,17 @@ function clusterWrite(id: string, status: ChatSandboxAction['approval']['status'
   return {
     approval: { id, status, duration: null },
     action: {
-      target: 'Cluster',
+      target: 'Kubernetes',
       summary: 'Delete pods/x in web on dev',
-      class: 'UpstreamWrite',
-      context: 'dev',
-      namespace: 'web',
-      verb: 'delete',
-      group: 'core',
-      kind: 'pods',
+      accessLevel: 'Write',
+      principal: 'Chat',
+      scope: 'c1/web',
+      accountName: 'dev',
+      service: '',
+      operation: 'delete',
+      resource: 'pods',
+      name: 'x',
+      once: false,
       grantable: true,
       commandRule: '',
       chatRule: '',
@@ -694,12 +771,15 @@ function cloudRequest(id: string, status: ChatSandboxAction['approval']['status'
     action: {
       target: 'AWS',
       summary: 'AWS: call ec2:TerminateInstances',
-      class: 'UpstreamWrite',
-      context: '',
-      namespace: '',
-      verb: 'TerminateInstances',
-      group: 'ec2',
-      kind: '',
+      accessLevel: 'Write',
+      principal: 'Chat',
+      scope: '123456789012/us-east-1',
+      accountName: '123456789012',
+      service: 'ec2',
+      operation: 'TerminateInstances',
+      resource: '',
+      name: '',
+      once: true,
       grantable: false,
       commandRule: '',
       chatRule: '',

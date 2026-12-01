@@ -15,13 +15,14 @@
 import { useMemo } from 'react';
 
 import { graphql } from '@/gql';
-import type { MemoryCountsWatchSubscription } from '@/gql/graphql';
+import type { MemoryCountsStateWatchSubscription } from '@/gql/graphql';
 import { EVERY } from '@/lib/cluster-scope';
-import { perFrame, useWatchSubscription } from '@/lib/graphql/use-watch-subscription';
+import { stateWatchReducer } from '@/lib/graphql/state-watch';
+import { useFoldedSubscription } from '@/lib/graphql/use-folded-subscription';
 
-const MemoryCountsWatch = graphql(`
-  subscription MemoryCountsWatch {
-    memoryCountsWatch {
+const MemoryCountsStateWatchDocument = graphql(`
+  subscription MemoryCountsStateWatch {
+    memoryCountsStateWatch {
       clusterID
       count
     }
@@ -29,11 +30,12 @@ const MemoryCountsWatch = graphql(`
 `);
 
 export function useMemoryCounts(): Map<string, number> | undefined {
-  const { data } = useWatchSubscription(
-    { query: MemoryCountsWatch },
-    perFrame<MemoryCountsWatchSubscription, MemoryCountsWatchSubscription['memoryCountsWatch']>(
-      (_prev, frame) => frame.memoryCountsWatch,
-    ),
+  const { data } = useFoldedSubscription<
+    MemoryCountsStateWatchSubscription,
+    MemoryCountsStateWatchSubscription['memoryCountsStateWatch']
+  >(
+    { query: MemoryCountsStateWatchDocument },
+    stateWatchReducer((frame) => frame.memoryCountsStateWatch),
   );
   return useMemo(() => data && new Map(data.map(({ clusterID, count }) => [clusterID ?? EVERY, count])), [data]);
 }

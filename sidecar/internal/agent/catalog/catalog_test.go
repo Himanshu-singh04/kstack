@@ -148,7 +148,7 @@ func TestADebugBaseURLMovesEveryModelOfTheRow(t *testing.T) {
 func TestEveryKeyedProviderResolves(t *testing.T) {
 	svc := llm.New(everyProvider(t)...)
 
-	for _, p := range svc.Providers() {
+	for _, p := range testutil.Current(t, svc.WatchProvidersState, "the providers") {
 		for _, m := range p.Catalog {
 			_, err := svc.Resolve(p.ID, m.ID, m.DefaultEffort)
 			assert.NoError(t, err, "%s/%s", p.ID, m.ID)
@@ -215,7 +215,7 @@ func TestTheConnectorRowsFollowTheirConnection(t *testing.T) {
 	svc := llm.New(New(Config{Credentials: creds, BaseURLs: baseURLs, VertexBaseURL: vertexBase}).Providers()...)
 	stop := creds.SyncCatalogs(poke.New(), svc, Models(baseURLs, vertexBase))
 	defer stop()
-	frames, cancel := svc.Subscribe()
+	frames, cancel := svc.WatchProvidersState()
 	defer cancel()
 	listed := func(id string) []llm.Model {
 		p, _ := svc.Provider(id)

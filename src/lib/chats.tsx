@@ -13,20 +13,26 @@
 // limitations under the License.
 
 // What a window reads about chats: the recent list and one chat's transcript, each a
-// delta watch folded into an id-keyed map. Stored records with no cache behind them,
-// so there is no provenance to guard and no need for `useCacheDeltaWatch`.
-import { useMemo } from 'react';
+// collection watch folded into an id-keyed map. Stored records with no cache behind them,
+// so there is no provenance to guard and no need for `useCacheCollectionWatch`.
+import { useMemo, useState } from 'react';
 
 import { graphql } from '@/gql';
-import type { ChatMessagesWatchSubscription, ChatMode, ChatsWatchSubscription, ToolActionKind } from '@/gql/graphql';
+import type {
+  ChatMessageCollectionWatchSubscription,
+  ChatMode,
+  ChatCollectionWatchSubscription,
+  ToolActionKind,
+} from '@/gql/graphql';
 import type { AppMode } from '@/lib/app-mode';
-import { applyChange } from '@/lib/clusters';
-import { useWatchSubscription, watchPhase } from '@/lib/graphql/use-watch-subscription';
-import type { WatchPhase } from '@/lib/graphql/use-watch-subscription';
+import { collectionWatchReducer } from '@/lib/graphql/collection-watch';
+import type { Keyed } from '@/lib/graphql/collection-watch';
+import { useFoldedSubscription, subscriptionPhase } from '@/lib/graphql/use-folded-subscription';
+import type { SubscriptionPhase } from '@/lib/graphql/use-folded-subscription';
 
-const ChatsWatchSubscription = graphql(`
-  subscription ChatsWatch {
-    chatsWatch {
+const ChatCollectionWatchDocument = graphql(`
+  subscription ChatCollectionWatch {
+    chatCollectionWatch {
       type
       chat {
         id
@@ -43,9 +49,9 @@ const ChatsWatchSubscription = graphql(`
   }
 `);
 
-const ChatMessagesWatchSubscription = graphql(`
-  subscription ChatMessagesWatch($chatID: ChatID!) {
-    chatMessagesWatch(chatID: $chatID) {
+const ChatMessageCollectionWatchDocument = graphql(`
+  subscription ChatMessageCollectionWatch($chatID: ChatID!) {
+    chatMessageCollectionWatch(chatID: $chatID) {
       type
       message {
         id
@@ -244,12 +250,15 @@ const ChatMessagesWatchSubscription = graphql(`
             action {
               target
               summary
-              class
-              context
-              namespace
-              verb
-              group
-              kind
+              accessLevel
+              principal
+              scope
+              accountName
+              service
+              operation
+              resource
+              name
+              once
               grantable
               commandRule
               chatRule
@@ -335,8 +344,8 @@ const ChatMessagesWatchSubscription = graphql(`
   }
 `);
 
-export type Chat = NonNullable<ChatsWatchSubscription['chatsWatch']['chat']>;
-export type ChatMessage = NonNullable<ChatMessagesWatchSubscription['chatMessagesWatch']['message']>;
+export type Chat = NonNullable<ChatCollectionWatchSubscription['chatCollectionWatch']['chat']>;
+export type ChatMessage = NonNullable<ChatMessageCollectionWatchSubscription['chatMessageCollectionWatch']['message']>;
 export type ChatToolCall = ChatMessage['toolCalls'][number];
 export type ChatSandboxAction = ChatToolCall['sandboxActions'][number];
 type ChatSandboxRequest = NonNullable<ChatSandboxAction['request']>;
@@ -346,7 +355,7 @@ export type PermissionTarget = NonNullable<ChatSandboxAction['action']>['target'
 
 /** A cloud platform's name in the user's words. */
 export const CLOUD_PLATFORM_NAMES: Record<PermissionTarget, string> = {
-  Cluster: 'Cluster',
+  Kubernetes: 'Kubernetes',
   AWS: 'AWS',
   GitHub: 'GitHub',
   GCP: 'Google Cloud',
@@ -374,41 +383,89 @@ export function inFlight(status: ChatMessage['status']): boolean {
 // through here, so they cannot disagree.
 export const chatModeOf = (mode: AppMode): ChatMode => (mode === 'dashboard' ? 'Dashboard' : 'Chat');
 
-export type Folded<T> = { items: Map<string, T>; synced: boolean };
+// A chat's title as the app names it. A chat can have none (its title reads as ""), and
+// a button or a sentence naming it would then be empty.
+export const chatTitleOf = (title: string): string => title || 'Untitled chat';
 
-// Folds one batch of frames. The Bookmark closes the snapshot and is keyed on `type`,
-// never on a missing entity: a nested non-null field erroring nulls its parent too,
-// and reading that as the boundary would call a half-listed collection complete.
-export function fold<T extends { id: string }>(
-  prev: Folded<T> | undefined,
-  frames: { type: string; entity: T | null | undefined }[],
-): Folded<T> {
-  const items = new Map(prev?.items);
-  let synced = prev?.synced ?? false;
-  frames.forEach(({ type, entity }) => {
-    if (type === 'Bookmark') synced = true;
-    else if (entity) applyChange(items, type, entity.id, entity);
-  });
-  return { items, synced };
+// The sidecar's rules for a title it is sent (`Rename`): trimmed of what Go's
+// `strings.TrimSpace` trims, then at most 80 code points on one line. JavaScript's `trim` is not
+// Go's: it keeps U+0085 and drops U+FEFF. A title can be a paste of any length, so both
+// read only as far as they must.
+export const MAX_CHAT_TITLE_LENGTH = 80;
+
+// Go's `unicode.IsSpace`. Every one is a single UTF-16 unit.
+function isGoSpace(code: number): boolean {
+  return (
+    (code >= 0x09 && code <= 0x0d) ||
+    code === 0x20 ||
+    code === 0x85 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
 }
+
+export function normalizeChatTitle(title: string): string {
+  let start = 0;
+  let end = title.length;
+  while (start < end && isGoSpace(title.charCodeAt(start))) start++;
+  while (end > start && isGoSpace(title.charCodeAt(end - 1))) end--;
+  return title.slice(start, end);
+}
+
+export function chatTitleTooLong(title: string): boolean {
+  const codePoints = normalizeChatTitle(title)[Symbol.iterator]();
+  for (let i = 0; i < MAX_CHAT_TITLE_LENGTH; i++) {
+    if (codePoints.next().done) return false;
+  }
+  return !codePoints.next().done;
+}
+
+// Unicode's mandatory line breaks, the sidecar's `lineBreaks`.
+const LINE_BREAK = /[\n\v\f\r\u0085\u2028\u2029]/;
+
+export function chatTitleHasLineBreak(title: string): boolean {
+  return LINE_BREAK.test(normalizeChatTitle(title));
+}
+
+const reduceChats = collectionWatchReducer(
+  ({ chatCollectionWatch: { type, chat } }: ChatCollectionWatchSubscription) => ({
+    type,
+    item: chat,
+  }),
+);
+
+const reduceChatMessages = collectionWatchReducer(
+  ({ chatMessageCollectionWatch: { type, message } }: ChatMessageCollectionWatchSubscription) => ({
+    type,
+    item: message,
+  }),
+);
 
 // Both watches are `unshared`: a consumer can mount into a stream already running
 // (the sidebar's list when the card reopens, a chat another window is streaming),
 // and a shared stream never replays the snapshot that opened it.
 
 /** The recent list, newest first. */
-export function useChats(): { chats: Chat[]; phase: WatchPhase } {
-  const { data, connected } = useWatchSubscription(
-    { query: ChatsWatchSubscription },
-    (prev: Folded<Chat> | undefined, frames) =>
-      fold(
-        prev,
-        frames.map(({ chatsWatch: { type, chat } }) => ({ type, entity: chat })),
-      ),
-    { unshared: true },
-  );
+export function useChats(): { chats: Chat[]; phase: SubscriptionPhase } {
+  const { data, connected } = useFoldedSubscription({ query: ChatCollectionWatchDocument }, reduceChats, {
+    unshared: true,
+  });
 
-  const items = data?.items;
+  // A reconnect replays the list from nothing. Until its Bookmark, the last synced list
+  // stands in for the rows the replay has yet to reach, each replaced as its own record
+  // lands: only the Bookmark can say a chat is gone.
+  const [lastSynced, setLastSynced] = useState<Keyed<Chat>>();
+  if (data?.snapshotComplete && data.items !== lastSynced) setLastSynced(data.items);
+  const items = useMemo(() => {
+    if (data?.snapshotComplete || !lastSynced) return data?.items;
+    return new Map([...lastSynced, ...(data?.items ?? [])]);
+  }, [data, lastSynced]);
   // `updatedAt` is an ISO string, so it is parsed rather than compared as text. The
   // sidecar stores millis, so two chats can share one; the id (opaque text) breaks the
   // tie, so the order is at least stable.
@@ -420,18 +477,14 @@ export function useChats(): { chats: Chat[]; phase: WatchPhase } {
     [items],
   );
 
-  return { chats, phase: watchPhase(!!data?.synced, connected) };
+  return { chats, phase: subscriptionPhase(!!data?.snapshotComplete, connected) };
 }
 
 /** One chat's messages in `seq` order. A streaming answer arrives as `Modified` frames carrying the whole text so far. */
-export function useChatMessages(chatID: string): { messages: ChatMessage[]; phase: WatchPhase } {
-  const { data, connected } = useWatchSubscription(
-    { query: ChatMessagesWatchSubscription, variables: { chatID } },
-    (prev: Folded<ChatMessage> | undefined, frames) =>
-      fold(
-        prev,
-        frames.map(({ chatMessagesWatch: { type, message } }) => ({ type, entity: message })),
-      ),
+export function useChatMessages(chatID: string): { messages: ChatMessage[]; phase: SubscriptionPhase } {
+  const { data, connected } = useFoldedSubscription(
+    { query: ChatMessageCollectionWatchDocument, variables: { chatID } },
+    reduceChatMessages,
     { unshared: true },
   );
 
@@ -439,7 +492,7 @@ export function useChatMessages(chatID: string): { messages: ChatMessage[]; phas
   // `seq` is the order; `createdAt` is not, since two windows can send into one chat.
   const messages = useMemo(() => [...(items?.values() ?? [])].toSorted((a, b) => a.seq - b.seq), [items]);
 
-  return { messages, phase: watchPhase(!!data?.synced, connected) };
+  return { messages, phase: subscriptionPhase(!!data?.snapshotComplete, connected) };
 }
 
 type TextBlock = { type: 'text'; text: string };

@@ -67,7 +67,7 @@ func (s *service) WatchCounts(ctx context.Context) (*Stream[[]Count], error) {
 		defer close(ch)
 		defer stop()
 		defer cancel()
-		rx := s.db.Subscribe(appdb.KeyMemories, appdb.KeyClusters)
+		rx := s.db.ListenForChanges(appdb.KeyMemories, appdb.KeyClusters)
 		defer rx.Close()
 		var prev []Count
 		first := true

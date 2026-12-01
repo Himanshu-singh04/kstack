@@ -34,19 +34,23 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/kstackhq/kstack/sidecar/internal/app"
+	"github.com/kstackhq/kstack/sidecar/internal/app/layout"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/ipc"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/logging"
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/safe"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/version"
 	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
@@ -72,8 +76,21 @@ func main() {
 	// The log flags decide where records go, so the command line is read before
 	// the logger exists. Nothing logs before it: configFromArgs doesn't, and the
 	// flag package prints a parse error to stderr itself.
-	cfg, err := configFromArgs(args[1:], getenv)
+	cfg, err := configFromArgs(args[1:], layout.KnownFolders(getenv))
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
 	if err != nil {
+		// configFromArgs has said why on stderr; the host shows a FATAL
+		// reason on its start screen.
+		fmt.Fprintf(os.Stdout, "FATAL %s\n", err)
+		os.Exit(2)
+	}
+	// Before the log, the first file opened: it opens in the resolved log
+	// folder.
+	if err := resolveFolders(&cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintf(os.Stdout, "FATAL %s\n", err)
 		os.Exit(2)
 	}
 	cfg.App.UserUmask = userUmask
@@ -81,7 +98,7 @@ func main() {
 	// inherits a provider key. A no-op after the re-exec.
 	takeProviderKeys()
 
-	logger, closeLog, logErr := logging.Open(cfg.LogFile, cfg.LogStderr, logging.ParseLevel(os.Getenv("KSTACK_LOG_LEVEL")))
+	logger, closeLog, logErr := openLog(cfg, logging.ParseLevel(os.Getenv("KSTACK_LOG_LEVEL")))
 	slog.SetDefault(logger)
 	if logErr != nil {
 		// Open handed back the stderr-only logger, so this reaches a terminal.
@@ -106,6 +123,29 @@ func main() {
 	os.Exit(code)
 }
 
+// openLog makes the log folder owner-only, and the Kstack folder above it, as
+// the host does, then opens the log there. A folder it cannot make leaves the
+// log on stderr, with the error, as a file Open cannot open does.
+func openLog(cfg config, level slog.Level) (*slog.Logger, func() error, error) {
+	if err := layout.MakeOwnerOnly(cfg.App.Folders.Layout, filepath.Dir(cfg.LogFile)); err != nil {
+		logger, closeLog, _ := logging.Open("", true, level)
+		return logger, closeLog, fmt.Errorf("log directory: %w", err)
+	}
+	return logging.Open(cfg.LogFile, cfg.LogStderr, level)
+}
+
+// ownSocket is the sidecar's socket as SweepStale lists it: in the resolved
+// runtime folder when it sits in the runtime folder. The host names the
+// socket as it names that folder, so on macOS under /var where the folder
+// swept is under /private/var.
+func ownSocket(cfg config) string {
+	dir := filepath.Dir(cfg.Socket)
+	if realpath.Same(dir, cfg.App.Folders.Runtime) {
+		return filepath.Join(cfg.App.Folders.Runtime, filepath.Base(cfg.Socket))
+	}
+	return cfg.Socket
+}
+
 // run is main without the process: it takes the shutdown context, the parsed
 // command line and the two streams the host talks over, and returns the exit
 // code instead of calling os.Exit. Everything main does after logging setup
@@ -123,13 +163,16 @@ func run(ctx context.Context, cfg config, stdin io.Reader, stdout io.Writer) int
 	// Named pipes vanish with their listener; only the UDS file needs cleanup.
 	removeSocket := func() { _ = os.Remove(cfg.Socket) }
 	defer removeSocket()
+	// A sidecar the host killed never ran its removal, so its socket is still
+	// here; this one's is bound by now, so it is told apart by name.
+	ipc.SweepStale(cfg.App.Folders.Runtime, ownSocket(cfg))
 
 	slog.Info("sidecar starting",
 		"version", version.Version,
 		"socket", cfg.Socket,
 		"pid", os.Getpid(),
 		"host_pid", cfg.HostPID,
-		"data_dir", cfg.App.DataDir,
+		"data_dir", cfg.App.Folders.Data,
 		"oauth_issuer", cfg.App.OAuthIssuerURL,
 	)
 

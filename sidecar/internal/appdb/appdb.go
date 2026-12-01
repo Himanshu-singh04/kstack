@@ -123,13 +123,23 @@ const (
 	// KeyMemories: a memories row was inserted, rewritten or removed by a write of
 	// the memory service. A cascade from a clusters delete notifies KeyClusters alone.
 	KeyMemories = "memories"
+	// KeyPermissions: a permission_modes row, or a permission_rules or
+	// folder_grants row whose chat_id is NULL, was written by the settings store.
+	KeyPermissions = "permissions"
+	// KeyExecutables: an executables row was registered or removed by the
+	// settings store.
+	KeyExecutables = "executables"
+	// KeySandboxPath: the PATH setting was saved, or a read of the login shell
+	// retook the zones, whether or not shell_path changed. Folder checks read
+	// both, so a folder grant's answer may have changed.
+	KeySandboxPath = "sandbox-path"
 )
 
 // MessagesKey: the chat's message rows changed. Re-read and diff.
 func MessagesKey(chatID string) string { return "messages/" + chatID }
 
-// GrantsKey: the chat's chat_grants rows changed: a grant written or revoked. A
-// cascade from a chat's delete notifies nothing here.
+// GrantsKey: the chat's permission_rules or folder_grants rows changed: a grant
+// written or revoked. A cascade from a chat's delete notifies nothing here.
 func GrantsKey(chatID string) string { return "grants/" + chatID }
 
 // Notify wakes every subscriber of key. Call it after a commit, never inside the
@@ -138,12 +148,12 @@ func (db *DB) Notify(key string) {
 	_ = db.hub.Sender().Send(key, struct{}{})
 }
 
-// Subscribe returns a receiver of pings on any of keys, coalesced per key. Subscribe
+// ListenForChanges returns a receiver of pings on any of keys, coalesced per key. Listen
 // before the first read, or a commit between the two is missed. Close the receiver
 // when done; DB.Close ends every receiver.
-func (db *DB) Subscribe(keys ...string) *conflate.Receiver[string, struct{}] {
+func (db *DB) ListenForChanges(keys ...string) *conflate.Receiver[string, struct{}] {
 	if len(keys) == 0 {
-		panic("appdb: Subscribe with no keys")
+		panic("appdb: ListenForChanges with no keys")
 	}
 	return db.hub.Receiver(db.hub.WithKeyFilter(func(k string) bool { return slices.Contains(keys, k) }))
 }

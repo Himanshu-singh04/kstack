@@ -51,8 +51,21 @@ func TestAFolderSpelledInAnotherCaseIsRefused(t *testing.T) {
 
 func TestWideHoldsTheVolumesOnMacOS(t *testing.T) {
 	f := newGrantFixture(t)
-	store, err := Open(filepath.Join(t.TempDir(), "settings.json"))
-	require.NoError(t, err)
-	s := NewService(store, func() Zones { return f.zones }, nil, "")
+	store := newStore(t)
+	s := NewService(store, func() Zones { return f.zones }, nil, nil, "")
 	assert.Contains(t, s.WideFolders(t.Context()), "/Volumes")
+}
+
+// A grant is taken in the disk's spelling, so the home is listed in it too,
+// whatever case HOME is in.
+func TestWideSpellsTheHomeAsTheDiskDoes(t *testing.T) {
+	f := newGrantFixture(t)
+	upper := filepath.Join(filepath.Dir(f.home), strings.ToUpper(filepath.Base(f.home)))
+	if _, err := os.Stat(upper); err != nil {
+		t.Skip("the filesystem is case-sensitive")
+	}
+	store := newStore(t)
+	s := NewService(store, func() Zones { return Zones{Home: upper} }, nil, nil, "")
+
+	assert.Equal(t, f.home, s.WideFolders(t.Context())[0])
 }

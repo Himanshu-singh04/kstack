@@ -15,9 +15,7 @@ import (
 	gqlerrors "github.com/kstackhq/kstack/sidecar/graph/errors"
 	"github.com/kstackhq/kstack/sidecar/graph/model"
 	"github.com/kstackhq/kstack/sidecar/internal/agent/chat"
-	"github.com/kstackhq/kstack/sidecar/internal/appdb"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/apimeta"
-	"github.com/kstackhq/kstack/sidecar/internal/lib/jsonsettings"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/oauth"
 	"github.com/kstackhq/kstack/sidecar/internal/llm"
 	"github.com/kstackhq/kstack/sidecar/internal/run/permissions"
@@ -30,6 +28,7 @@ import (
 	"github.com/kstackhq/kstack/sidecar/internal/services/envvars"
 	"github.com/kstackhq/kstack/sidecar/internal/services/memory"
 	"github.com/kstackhq/kstack/sidecar/internal/services/providercredentials"
+	"github.com/kstackhq/kstack/sidecar/internal/services/settings"
 	"github.com/kstackhq/kstack/sidecar/internal/services/toolsettings"
 	"github.com/kstackhq/kstack/sidecar/internal/tools/bash"
 )
@@ -289,6 +288,13 @@ func (r *mutationResolver) ClusterMonitoringEnabledSet(ctx context.Context, id a
 	return c, clusterErr(err)
 }
 
+// ClusterDefaultSet is the resolver for the clusterDefaultSet field. The previous
+// default's change reaches the webview through the cluster watch.
+func (r *mutationResolver) ClusterDefaultSet(ctx context.Context, id apimeta.ClusterID, isDefault bool) (*cluster.Cluster, error) {
+	c, err := r.ClusterSvc.Clusters().SetDefault(ctx, id, isDefault)
+	return c, clusterErr(err)
+}
+
 // ClusterConnectionRetry is the resolver for the clusterConnectionRetry field. It
 // resolves when the probe it asked for has finished, so the request is held open for
 // that long. What the probe found lands on the record's conditions and reaches the
@@ -401,28 +407,26 @@ func (r *mutationResolver) SandboxCloudAccessSet(ctx context.Context, target per
 	if !slices.Contains(r.CloudTargets, target) {
 		return nil, gqlerrors.NewValidationError("sandbox-cloud", "This build has no switch for that target.")
 	}
-	if err := r.Settings.SetCloud(target, on); err != nil { // coverage:ignore a listed cloud platform has a switch, so only the file's write fails
+	if err := r.Settings.SetCloudPlatformSwitch(ctx, target, on); err != nil {
 		return nil, err
 	}
-	return r.cloudAccess(), nil
+	return r.cloudAccess(ctx)
 }
 
-// SandboxPathInclude is the resolver for the sandboxPathInclude field.
-func (r *mutationResolver) SandboxPathInclude(ctx context.Context, dir string, target string) ([]*model.SandboxPathEntry, error) {
-	entries, err := r.Settings.AdoptPath(dir, target)
-	return sandboxPathOf(entries), sandboxPathErr(err)
-}
-
-// SandboxPathRemove is the resolver for the sandboxPathRemove field.
-func (r *mutationResolver) SandboxPathRemove(ctx context.Context, dir string) ([]*model.SandboxPathEntry, error) {
-	entries, err := r.Settings.DropPath(dir)
-	return sandboxPathOf(entries), sandboxPathErr(err)
+// SandboxPathSet is the resolver for the sandboxPathSet field.
+func (r *mutationResolver) SandboxPathSet(ctx context.Context, value string) (*model.SandboxPath, error) {
+	if err := r.Settings.SetPath(ctx, value); err != nil {
+		return nil, sandboxPathErr(err)
+	}
+	return r.sandboxPathAfter(ctx, "Your PATH was saved")
 }
 
 // SandboxPathRefresh is the resolver for the sandboxPathRefresh field.
-func (r *mutationResolver) SandboxPathRefresh(ctx context.Context) ([]*model.SandboxPathEntry, error) {
-	entries, err := r.Settings.RefreshPath(ctx)
-	return sandboxPathOf(entries), sandboxPathErr(err)
+func (r *mutationResolver) SandboxPathRefresh(ctx context.Context) (*model.SandboxPath, error) {
+	if err := r.Settings.RefreshPath(ctx); err != nil {
+		return nil, sandboxPathErr(err)
+	}
+	return r.sandboxPathAfter(ctx, "Your shell's PATH was read")
 }
 
 // SandboxExecutablesProbe is the resolver for the sandboxExecutablesProbe field.
@@ -430,8 +434,13 @@ func (r *mutationResolver) SandboxExecutablesProbe(ctx context.Context) ([]*mode
 	if !r.probes() {
 		return nil, noSandboxExecutables()
 	}
-	r.Executables.StartProbe(r.registeredExecutables())
-	return sandboxExecutablesOf(r.Executables.Report(r.registeredExecutables())), nil
+	// One read, so none fails once the probe has started.
+	registered, err := r.Settings.Executables(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.Executables.StartProbe(registered)
+	return sandboxExecutablesOf(r.Executables.Report(registered)), nil
 }
 
 // SandboxConsoleRun is the resolver for the sandboxConsoleRun field.
@@ -463,21 +472,21 @@ func (r *mutationResolver) SandboxExecutableRegister(ctx context.Context, name s
 	if invocation != nil {
 		given = *invocation
 	}
-	if err := r.Settings.RegisterExecutable(name, given); err != nil {
+	if err := r.Settings.RegisterExecutable(ctx, name, given); err != nil {
 		return nil, sandboxExecutableErr(err)
 	}
-	return sandboxExecutablesOf(r.Executables.Report(r.registeredExecutables())), nil
+	return r.executablesAfter(ctx, "The executable was registered")
 }
 
 // SandboxExecutableRemove is the resolver for the sandboxExecutableRemove field.
 func (r *mutationResolver) SandboxExecutableRemove(ctx context.Context, name string) ([]*model.SandboxExecutable, error) {
-	if err := r.Settings.RemoveExecutable(name); err != nil {
+	if err := r.Settings.RemoveExecutable(ctx, name); err != nil {
 		return nil, sandboxExecutableErr(err)
 	}
 	if !r.probes() {
 		return []*model.SandboxExecutable{}, nil
 	}
-	return sandboxExecutablesOf(r.Executables.Report(r.registeredExecutables())), nil
+	return r.executablesAfter(ctx, "The executable was removed")
 }
 
 // EnvVarSet is the resolver for the envVarSet field. Its answer is read after
@@ -542,74 +551,79 @@ func (r *mutationResolver) ToolSettingSet(ctx context.Context, name string, enab
 	if err != nil {
 		return nil, err
 	}
-	return r.Query().ToolSettings(ctx)
+	list, err := r.ToolSettings.List(ctx)
+	return ptrSlice(list), err
 }
 
 // PermissionDefaultModeSet is the resolver for the permissionDefaultModeSet field.
-func (r *mutationResolver) PermissionDefaultModeSet(ctx context.Context, mode permissions.Mode) (*model.PermissionSettings, error) {
-	return r.permissionsAfter(ctx, r.Settings.SetDefaultMode(mode))
+func (r *mutationResolver) PermissionDefaultModeSet(ctx context.Context, target permissions.Target, mode permissions.Mode) (*model.PermissionSettings, error) {
+	return r.permissionsAfter(ctx, r.Settings.SetMode(ctx, target, "*", mode))
 }
 
 // PermissionModeSet is the resolver for the permissionModeSet field.
-func (r *mutationResolver) PermissionModeSet(ctx context.Context, context string, mode permissions.Mode) (*model.PermissionSettings, error) {
-	return r.permissionsAfter(ctx, r.Settings.SetMode(context, mode))
+func (r *mutationResolver) PermissionModeSet(ctx context.Context, target permissions.Target, account string, mode permissions.Mode) (*model.PermissionSettings, error) {
+	if account == "*" {
+		return nil, gqlerrors.NewValidationError("permission", "an account is one name, with no / and no * or ?")
+	}
+	return r.permissionsAfter(ctx, r.Settings.SetMode(ctx, target, account, mode))
 }
 
 // PermissionModeClear is the resolver for the permissionModeClear field.
-func (r *mutationResolver) PermissionModeClear(ctx context.Context, context string) (*model.PermissionSettings, error) {
-	return r.permissionsAfter(ctx, r.Settings.ClearMode(context))
+func (r *mutationResolver) PermissionModeClear(ctx context.Context, target permissions.Target, account string) (*model.PermissionSettings, error) {
+	if account == "*" {
+		return nil, gqlerrors.NewValidationError("permission", "an account is one name, with no / and no * or ?")
+	}
+	return r.permissionsAfter(ctx, r.Settings.ClearMode(ctx, target, account))
 }
 
 // PermissionRuleAdd is the resolver for the permissionRuleAdd field.
 func (r *mutationResolver) PermissionRuleAdd(ctx context.Context, input model.PermissionRuleInput) (*model.PermissionSettings, error) {
-	rule := permissions.Rule{
-		ID: appdb.NewID(), Effect: input.Effect, Class: input.Class,
-		Context: input.Context, Namespace: input.Namespace, Verb: input.Verb, Group: input.Group, Kind: input.Kind,
-	}
-	return r.permissionsAfter(ctx, r.Settings.AddRule(rule))
+	_, err := r.Settings.AddRule(ctx, ruleOf(input))
+	return r.permissionsAfter(ctx, err)
+}
+
+// PermissionRuleUpdate is the resolver for the permissionRuleUpdate field.
+func (r *mutationResolver) PermissionRuleUpdate(ctx context.Context, id string, input model.PermissionRuleInput) (*model.PermissionSettings, error) {
+	_, err := r.Settings.UpdateRule(ctx, id, ruleOf(input))
+	return r.permissionsAfter(ctx, err)
 }
 
 // PermissionRuleRemove is the resolver for the permissionRuleRemove field.
 func (r *mutationResolver) PermissionRuleRemove(ctx context.Context, id string) (*model.PermissionSettings, error) {
-	return r.permissionsAfter(ctx, r.Settings.RemoveRule(id))
+	return r.permissionsAfter(ctx, r.Settings.RemoveRule(ctx, id))
 }
 
-// ChatGrantRemove is the resolver for the chatGrantRemove field.
-func (r *mutationResolver) ChatGrantRemove(ctx context.Context, chatID apimeta.ChatID, id string) ([]*permissions.Rule, error) {
-	rules, err := r.ChatSvc.RemoveChatGrant(ctx, chatID, id)
+// ChatPermissionRuleRemove is the resolver for the chatPermissionRuleRemove field.
+func (r *mutationResolver) ChatPermissionRuleRemove(ctx context.Context, chatID apimeta.ChatID, id string) ([]*permissions.Rule, error) {
+	rules, err := r.ChatSvc.RemoveChatRule(ctx, chatID, id)
 	if err != nil {
 		return nil, chatErr(err)
 	}
 	return rulePointers(rules), nil
 }
 
-// PermissionDiscardRefused is the resolver for the permissionDiscardRefused field.
-func (r *mutationResolver) PermissionDiscardRefused(ctx context.Context, field string) (*model.PermissionSettings, error) {
-	return r.permissionsAfter(ctx, r.Settings.DiscardRefused(field))
-}
-
 // FolderGrant is the resolver for the folderGrant field.
 func (r *mutationResolver) FolderGrant(ctx context.Context, chatID *apimeta.ChatID, path string, write bool, duration model.GrantDuration) (*model.SandboxFolders, error) {
-	// An always grant belongs to no chat, and a chat's grant names its chat.
-	var chat apimeta.ChatID
-	if duration == model.GrantDurationChat {
-		if chatID == nil || *chatID == "" {
-			return nil, gqlerrors.NewValidationError("chatID", "a grant for a chat names the chat")
-		}
-		chat = *chatID
+	chat, err := granteeOf(chatID, duration)
+	if err != nil {
+		return nil, err
 	}
 	if err := r.ChatSvc.GrantFolder(ctx, chat, path, write); err != nil {
 		return nil, folderErr(err)
 	}
-	return r.sandboxFolders(ctx, chat), nil
+	return r.sandboxFoldersAfter(ctx, chat, "The folder was granted")
 }
 
 // FolderRevoke is the resolver for the folderRevoke field.
-func (r *mutationResolver) FolderRevoke(ctx context.Context, id string) (*model.SandboxFolders, error) {
-	if err := r.ChatSvc.RevokeFolder(id); err != nil {
+func (r *mutationResolver) FolderRevoke(ctx context.Context, chatID *apimeta.ChatID, id string, duration model.GrantDuration) (*model.SandboxFolders, error) {
+	chat, err := granteeOf(chatID, duration)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.ChatSvc.RevokeFolder(ctx, chat, id); err != nil {
 		return nil, folderErr(err)
 	}
-	return r.sandboxFolders(ctx, ""), nil
+	return r.sandboxFoldersAfter(ctx, chat, "The grant was removed")
 }
 
 // AuthLoginStart is the resolver for the authLoginStart field: it returns once the
@@ -772,6 +786,37 @@ func (r *openRouterConnectionResolver) Failure(ctx context.Context, obj *connect
 	return &obj.Failure, nil
 }
 
+// Principal is the resolver for the principal field.
+func (r *permissionActionResolver) Principal(ctx context.Context, obj *chat.PermissionAction) (*permissions.Principal, error) {
+	if obj.Action.Principal == "" {
+		return nil, nil
+	}
+	return &obj.Action.Principal, nil
+}
+
+// Principal is the resolver for the principal field.
+func (r *permissionRuleResolver) Principal(ctx context.Context, obj *permissions.Rule) (*permissions.Principal, error) {
+	if obj.Principal == "*" {
+		return nil, nil
+	}
+	p := permissions.Principal(obj.Principal)
+	return &p, nil
+}
+
+// Target is the resolver for the target field.
+func (r *permissionRuleResolver) Target(ctx context.Context, obj *permissions.Rule) (*permissions.Target, error) {
+	if obj.Target == "*" {
+		return nil, nil
+	}
+	t := permissions.Target(obj.Target)
+	return &t, nil
+}
+
+// Line is the resolver for the line field.
+func (r *permissionRuleResolver) Line(ctx context.Context, obj *permissions.Rule) (string, error) {
+	return r.ruleLine(ctx, *obj)
+}
+
 // KeyVariable is the resolver for the keyVariable field.
 func (r *providerCredentialStateResolver) KeyVariable(ctx context.Context, obj *providercredentials.State) (*string, error) {
 	if obj.KeyVar == "" {
@@ -788,154 +833,50 @@ func (r *providerCredentialStateResolver) Failure(ctx context.Context, obj *prov
 	return &obj.Failure, nil
 }
 
-// MemoryCounts is the resolver for the memoryCounts field.
-func memoryCountsOf(counts []memory.Count) []*model.MemoryCount {
-	out := make([]*model.MemoryCount, 0, len(counts))
-	for _, item := range counts {
-		out = append(out, &model.MemoryCount{ClusterID: item.ClusterID, Count: item.Count})
-	}
-	return out
+// SandboxStateGet is the resolver for the sandboxStateGet field.
+func (r *queryResolver) SandboxStateGet(ctx context.Context) (*sandbox.State, error) {
+	return &r.Resolver.SandboxState, nil
 }
 
-func (r *queryResolver) MemoryCounts(ctx context.Context) ([]*model.MemoryCount, error) {
-	counts, err := r.MemorySvc.Counts(ctx)
-	if err != nil {
-		return nil, memoryErr(err)
-	}
-	return memoryCountsOf(counts), nil
+// SandboxCloudAccessGet is the resolver for the sandboxCloudAccessGet field.
+func (r *queryResolver) SandboxCloudAccessGet(ctx context.Context) ([]*model.CloudAccess, error) {
+	return r.cloudAccess(ctx)
 }
 
-// Models is the resolver for the models field.
-func (r *queryResolver) Models(ctx context.Context) ([]*model.Model, error) {
-	return modelsOf(r.LLMSvc.Providers()), nil
+// SandboxPathGet is the resolver for the sandboxPathGet field.
+func (r *queryResolver) SandboxPathGet(ctx context.Context) (*model.SandboxPath, error) {
+	return r.sandboxPath(ctx)
 }
 
-// ProviderCredentials is the resolver for the providerCredentials field.
-func (r *queryResolver) ProviderCredentials(ctx context.Context) ([]*providercredentials.State, error) {
-	return ptrSlice(r.Resolver.ProviderCredentials.States()), nil
-}
-
-// Sandbox is the resolver for the sandbox field.
-func (r *queryResolver) Sandbox(ctx context.Context) (*sandbox.Status, error) {
-	return &r.Resolver.SandboxStatus, nil
-}
-
-// Cluster is the resolver for the cluster field. An id naming nothing is null per the
-// schema, not an error; one still being torn down resolves like any other, carrying
-// its deletionRequestedAt.
-func (r *queryResolver) Cluster(ctx context.Context, id apimeta.ClusterID) (*cluster.Cluster, error) {
-	return r.ClusterSvc.Clusters().Get(ctx, id)
-}
-
-// Clusters is the resolver for the clusters field. Nested objects resolve lazily
-// per-selection.
-func (r *queryResolver) Clusters(ctx context.Context) ([]*cluster.Cluster, error) {
-	return r.ClusterSvc.Clusters().List(ctx)
-}
-
-// ClusterCache is the resolver for the clusterCache field. An id naming nothing is
-// null per the schema, not an error.
-func (r *queryResolver) ClusterCache(ctx context.Context, id apimeta.ObjectID) (*cluster.ClusterCache, error) {
-	return r.ClusterSvc.Caches().Get(ctx, id)
-}
-
-// ClusterCaches is the resolver for the clusterCaches field — every cache, or one
-// cluster's when scoped. A nil clusterID is the unscoped read, not a missing argument.
-func (r *queryResolver) ClusterCaches(ctx context.Context, clusterID *apimeta.ClusterID) ([]*cluster.ClusterCache, error) {
-	if clusterID != nil {
-		return r.ClusterSvc.Caches().ListByCluster(ctx, *clusterID)
-	}
-	return r.ClusterSvc.Caches().List(ctx)
-}
-
-// ClusterCachedKind is the resolver for the clusterCachedKind field. An id
-// naming nothing is null per the schema, not an error.
-func (r *queryResolver) ClusterCachedKind(ctx context.Context, id apimeta.ObjectID) (*cluster.ClusterCachedKind, error) {
-	return r.ClusterSvc.CachedKinds().Get(ctx, id)
-}
-
-// ClusterCachedKinds is the resolver for the clusterCachedKinds field — every
-// per-kind record, or one cache's when scoped.
-func (r *queryResolver) ClusterCachedKinds(ctx context.Context, cacheID *apimeta.ObjectID) ([]*cluster.ClusterCachedKind, error) {
-	if cacheID != nil {
-		return r.ClusterSvc.CachedKinds().ListByCache(ctx, *cacheID)
-	}
-	return r.ClusterSvc.CachedKinds().List(ctx)
-}
-
-// SettingsRefused is the resolver for the settingsRefused field.
-func (r *queryResolver) SettingsRefused(ctx context.Context) ([]*jsonsettings.Refusal, error) {
-	refused := r.Settings.Refused()
-	out := make([]*jsonsettings.Refusal, len(refused))
-	for i := range refused {
-		out[i] = &refused[i]
-	}
-	return out, nil
-}
-
-// SandboxCloudAccess is the resolver for the sandboxCloudAccess field.
-func (r *queryResolver) SandboxCloudAccess(ctx context.Context) ([]*model.CloudAccess, error) {
-	return r.cloudAccess(), nil
-}
-
-// SandboxPath is the resolver for the sandboxPath field.
-func (r *queryResolver) SandboxPath(ctx context.Context) ([]*model.SandboxPathEntry, error) {
-	return sandboxPathOf(r.Settings.Path()), nil
-}
-
-// SandboxPathFault is the resolver for the sandboxPathFault field.
-func (r *queryResolver) SandboxPathFault(ctx context.Context) (*string, error) {
+// SandboxPathFaultGet is the resolver for the sandboxPathFaultGet field.
+func (r *queryResolver) SandboxPathFaultGet(ctx context.Context) (*string, error) {
 	if fault := r.Settings.PathFault(); fault != "" {
 		return &fault, nil
 	}
 	return nil, nil
 }
 
-// SandboxPathResolved is the resolver for the sandboxPathResolved field.
-func (r *queryResolver) SandboxPathResolved(ctx context.Context) (bool, error) {
-	return r.Settings.PathResolved(), nil
-}
-
-// SandboxExecutables is the resolver for the sandboxExecutables field.
-func (r *queryResolver) SandboxExecutables(ctx context.Context) ([]*model.SandboxExecutable, error) {
-	if !r.probes() {
-		return []*model.SandboxExecutable{}, nil
-	}
-	return sandboxExecutablesOf(r.Executables.Report(r.registeredExecutables())), nil
-}
-
-// EnvVars is the resolver for the envVars field.
-func (r *queryResolver) EnvVars(ctx context.Context, clusterID *apimeta.ClusterID) ([]*envvars.Var, error) {
+// EnvVarsGet is the resolver for the envVarsGet field.
+func (r *queryResolver) EnvVarsGet(ctx context.Context, clusterID *apimeta.ClusterID) ([]*envvars.Var, error) {
 	return r.envVars(ctx, scopeOf(clusterID))
 }
 
-// PermissionSettings is the resolver for the permissionSettings field.
-func (r *queryResolver) PermissionSettings(ctx context.Context) (*model.PermissionSettings, error) {
+// PermissionSettingsGet is the resolver for the permissionSettingsGet field.
+func (r *queryResolver) PermissionSettingsGet(ctx context.Context) (*model.PermissionSettings, error) {
 	return r.permissionSettings(ctx)
 }
 
-// SandboxFolders is the resolver for the sandboxFolders field.
-func (r *queryResolver) SandboxFolders(ctx context.Context, chatID *apimeta.ChatID) (*model.SandboxFolders, error) {
-	return r.sandboxFolders(ctx, valueOf(chatID)), nil
-}
-
-// ChatGrants is the resolver for the chatGrants field.
-func (r *queryResolver) ChatGrants(ctx context.Context, chatID apimeta.ChatID) ([]*permissions.Rule, error) {
-	rules, err := r.ChatSvc.ChatGrants(ctx, chatID)
+// ChatPermissionRulesGet is the resolver for the chatPermissionRulesGet field.
+func (r *queryResolver) ChatPermissionRulesGet(ctx context.Context, chatID apimeta.ChatID) ([]*permissions.Rule, error) {
+	rules, err := r.ChatSvc.ChatRules(ctx, chatID)
 	if err != nil {
 		return nil, chatErr(err)
 	}
 	return rulePointers(rules), nil
 }
 
-// ToolSettings is the resolver for the toolSettings field.
-func (r *queryResolver) ToolSettings(ctx context.Context) ([]*toolsettings.Setting, error) {
-	list, err := r.Resolver.ToolSettings.List(ctx)
-	return ptrSlice(list), err
-}
-
 // LogsFetch is the resolver for the logsFetch field.
-func (r *queryResolver) LogsFetch(ctx context.Context, id apimeta.ClusterID, request model.LogsFetchInput) (*model.LogRecordsPage, error) {
+func (r *queryResolver) LogsFetch(ctx context.Context, id apimeta.ClusterID, request model.LogsFetchInput) (*model.LogsFetchResult, error) {
 	q, err := fetchRequestOf(request)
 	if err != nil {
 		return nil, logsErr(err)
@@ -947,231 +888,196 @@ func (r *queryResolver) LogsFetch(ctx context.Context, id apimeta.ClusterID, req
 	return pageOf(resp), nil
 }
 
-// AuthState is the resolver for the authState field.
-func (r *queryResolver) AuthState(ctx context.Context) (*connectors.State, error) {
-	state := r.Auth.State()
-	return &state, nil
-}
-
-// ChatGPTConnection is the resolver for the chatGPTConnection field.
-func (r *queryResolver) ChatGPTConnection(ctx context.Context) (*connectors.State, error) {
-	st := r.ChatGPT.State()
-	return &st, nil
-}
-
-// OpenRouterConnection is the resolver for the openRouterConnection field.
-func (r *queryResolver) OpenRouterConnection(ctx context.Context) (*connectors.State, error) {
-	st := r.OpenRouter.State()
-	return &st, nil
-}
-
-// AWSConnection is the resolver for the awsConnection field.
-func (r *queryResolver) AWSConnection(ctx context.Context) (*connectors.State, error) {
-	st := r.AWS.State()
-	return &st, nil
-}
-
-// GitHubConnection is the resolver for the gitHubConnection field.
-func (r *queryResolver) GitHubConnection(ctx context.Context) (*connectors.State, error) {
-	st := r.GitHub.State()
-	return &st, nil
-}
-
-// GoogleConnection is the resolver for the googleConnection field.
-func (r *queryResolver) GoogleConnection(ctx context.Context) (*connectors.State, error) {
-	st := r.Google.State()
-	return &st, nil
-}
-
-// EventsWatch is the resolver for the eventsWatch field — the live event tail for any
+// ObjectEventFeed is the resolver for the objectEventFeed field — the live event feed of any
 // record with a timeline, decoupled from that record's own watch.
-func (r *subscriptionResolver) EventsWatch(ctx context.Context, id apimeta.ObjectID, category *string) (<-chan *cluster.EventWatchFrame, error) {
-	st, err := r.ClusterSvc.WatchEvents(ctx, id, category)
+func (r *subscriptionResolver) ObjectEventFeed(ctx context.Context, id apimeta.ObjectID, category *string) (<-chan *cluster.EventFeedFrame, error) {
+	st, err := r.ClusterSvc.SubscribeObjectEventFeed(ctx, id, category)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ClustersWatch is the resolver for the clustersWatch field — the cluster list as
-// a delta watch (Added snapshot, then per-cluster Added/Modified/Deleted). Cache
-// sync status rides clusterCachesWatch, joined client-side.
-func (r *subscriptionResolver) ClustersWatch(ctx context.Context) (<-chan *cluster.ClusterWatchFrame, error) {
-	st, err := r.ClusterSvc.Clusters().WatchList(ctx)
+// ClusterCollectionWatch is the resolver for the clusterCollectionWatch field — the cluster list as
+// a collection watch (Added snapshot, then per-cluster Added/Modified/Deleted). Cache
+// sync status rides clusterCacheCollectionWatch, joined client-side.
+func (r *subscriptionResolver) ClusterCollectionWatch(ctx context.Context) (<-chan *cluster.ClusterCollectionWatchFrame, error) {
+	st, err := r.ClusterSvc.Clusters().WatchCollection(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ClusterEventsWatch is the resolver for the clusterEventsWatch field — the cluster's
-// own event tail, the same shape as EventsWatch under the cluster's id.
-func (r *subscriptionResolver) ClusterEventsWatch(ctx context.Context, id apimeta.ClusterID, category *string) (<-chan *cluster.EventWatchFrame, error) {
-	st, err := r.ClusterSvc.Clusters().WatchEvents(ctx, id, category)
+// ClusterEventFeed is the resolver for the clusterEventFeed field — the cluster's
+// own event feed, the same shape as ObjectEventFeed under the cluster's id.
+func (r *subscriptionResolver) ClusterEventFeed(ctx context.Context, id apimeta.ClusterID, category *string) (<-chan *cluster.EventFeedFrame, error) {
+	st, err := r.ClusterSvc.Clusters().SubscribeEventFeed(ctx, id, category)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ClusterScheduleWatch is the resolver for the clusterScheduleWatch field — the
-// live reconcile-schedule gauge for one cluster (next-attempt countdown),
-// decoupled from clustersWatch.
-func (r *subscriptionResolver) ClusterScheduleWatch(ctx context.Context, id apimeta.ClusterID) (<-chan *cluster.Schedule, error) {
-	ch, err := r.ClusterSvc.Clusters().WatchSchedule(ctx, id)
+// ClusterScheduleStateWatch is the resolver for the clusterScheduleStateWatch field — the
+// reconcile-schedule state watch for one cluster (next-attempt countdown),
+// decoupled from clusterCollectionWatch.
+func (r *subscriptionResolver) ClusterScheduleStateWatch(ctx context.Context, id apimeta.ClusterID) (<-chan *cluster.Schedule, error) {
+	ch, err := r.ClusterSvc.Clusters().WatchScheduleState(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return ptrStream(ctx, ch), nil
+	return ptrSubscription(ctx, ch), nil
 }
 
-// ClusterDataRateWatch is the resolver for the clusterDataRateWatch field.
-func (r *subscriptionResolver) ClusterDataRateWatch(ctx context.Context, id apimeta.ClusterID) (<-chan *cluster.ClusterDataRateSeriesFrame, error) {
-	ch, err := r.ClusterSvc.Clusters().WatchDataRate(ctx, id)
+// ClusterDataRateSampleFeed is the resolver for the clusterDataRateSampleFeed field.
+func (r *subscriptionResolver) ClusterDataRateSampleFeed(ctx context.Context, id apimeta.ClusterID) (<-chan *cluster.ClusterDataRateSampleFeedFrame, error) {
+	ch, err := r.ClusterSvc.Clusters().SubscribeDataRateSampleFeed(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return ptrStream(ctx, ch), nil
+	return ptrSubscription(ctx, ch), nil
 }
 
-// ClusterCachesWatch is the resolver for the clusterCachesWatch field — cache
-// records as a delta watch parallel to clustersWatch, joined to clusters
+// ClusterCacheCollectionWatch is the resolver for the clusterCacheCollectionWatch field — cache
+// records as a collection watch parallel to clusterCollectionWatch, joined to clusters
 // client-side by clusterID.
-func (r *subscriptionResolver) ClusterCachesWatch(ctx context.Context) (<-chan *cluster.ClusterCacheWatchFrame, error) {
-	st, err := r.ClusterSvc.Caches().WatchList(ctx)
+func (r *subscriptionResolver) ClusterCacheCollectionWatch(ctx context.Context) (<-chan *cluster.ClusterCacheCollectionWatchFrame, error) {
+	st, err := r.ClusterSvc.Caches().WatchCollection(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ClusterCacheHealthWatch is the resolver for the clusterCacheHealthWatch field.
-func (r *subscriptionResolver) ClusterCacheHealthWatch(ctx context.Context) (<-chan *cluster.ClusterCacheHealth, error) {
-	st, err := r.ClusterSvc.Caches().WatchHealth(ctx)
+// ClusterCacheHealthKeyedStateWatch is the resolver for the clusterCacheHealthKeyedStateWatch field.
+func (r *subscriptionResolver) ClusterCacheHealthKeyedStateWatch(ctx context.Context) (<-chan *cluster.ClusterCacheHealth, error) {
+	st, err := r.ClusterSvc.Caches().WatchHealthKeyedState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ClusterCachedKindsWatch is the resolver for the clusterCachedKindsWatch field —
-// one cache's per-kind sync records as a delta watch. Cache-scoped, unlike the sibling
+// ClusterCachedKindCollectionWatch is the resolver for the clusterCachedKindCollectionWatch field —
+// one cache's per-kind sync records as a collection watch. Cache-scoped, unlike the sibling
 // object watches: there is one record per synced kind.
-func (r *subscriptionResolver) ClusterCachedKindsWatch(ctx context.Context, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCachedKindWatchFrame, error) {
-	st, err := r.ClusterSvc.CachedKinds().WatchByCache(ctx, cacheID)
+func (r *subscriptionResolver) ClusterCachedKindCollectionWatch(ctx context.Context, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCachedKindCollectionWatchFrame, error) {
+	st, err := r.ClusterSvc.CachedKinds().WatchCollectionByCache(ctx, cacheID)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ClusterCacheStatsWatch is the resolver for the clusterCacheStatsWatch field — one
-// cache's contents as a live gauge, streamed because the ClusterCache.stats field freezes
+// ClusterCacheStatsStateWatch is the resolver for the clusterCacheStatsStateWatch field — one
+// cache's contents as a state watch, streamed because the ClusterCache.stats field freezes
 // once its record stops changing.
-func (r *subscriptionResolver) ClusterCacheStatsWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCacheStats, error) {
-	stream, err := r.ClusterSvc.Caches().WatchStats(ctx, id, cacheID)
+func (r *subscriptionResolver) ClusterCacheStatsStateWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCacheStats, error) {
+	stream, err := r.ClusterSvc.Caches().WatchStatsState(ctx, id, cacheID)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, stream.Frames, stream.Err), nil
+	return subscriptionStream(ctx, stream.Frames, stream.Err), nil
 }
 
-// ClusterCacheSyncStatusWatch is the resolver for the clusterCacheSyncStatusWatch field —
-// one cache's sync detail as a gauge. The only thing on the wire carrying a per-kind verdict.
-func (r *subscriptionResolver) ClusterCacheSyncStatusWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCacheSyncStatus, error) {
-	stream, err := r.ClusterSvc.Caches().WatchSyncStatus(ctx, id, cacheID)
+// ClusterCacheSyncStateWatch is the resolver for the clusterCacheSyncStateWatch field —
+// one cache's sync detail as a state watch. The only thing on the wire carrying a per-kind verdict.
+func (r *subscriptionResolver) ClusterCacheSyncStateWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCacheSyncState, error) {
+	stream, err := r.ClusterSvc.Caches().WatchSyncState(ctx, id, cacheID)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, stream.Frames, stream.Err), nil
+	return subscriptionStream(ctx, stream.Frames, stream.Err), nil
 }
 
-// ClusterCachedDataKindsWatch is the resolver for the clusterCachedDataKindsWatch field — one
-// ClusterCache's kind catalog as a delta watch (the live counterpart of
+// ClusterCachedDataKindCollectionWatch is the resolver for the clusterCachedDataKindCollectionWatch field — one
+// ClusterCache's kind catalog as a collection watch (the live counterpart of
 // ClusterCache.kinds), so the dashboard nav's kinds + counts track the cluster in
 // real time.
-func (r *subscriptionResolver) ClusterCachedDataKindsWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID, namespace string) (<-chan *cluster.ClusterCachedDataKindWatchFrame, error) {
-	stream, err := r.ClusterSvc.CachedData().WatchKinds(ctx, id, cacheID, namespace)
+func (r *subscriptionResolver) ClusterCachedDataKindCollectionWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID, namespace string) (<-chan *cluster.ClusterCachedDataKindCollectionWatchFrame, error) {
+	stream, err := r.ClusterSvc.CachedData().WatchKindCollection(ctx, id, cacheID, namespace)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, stream.Frames, stream.Err), nil
+	return subscriptionStream(ctx, stream.Frames, stream.Err), nil
 }
 
-// ClusterCachedDataEventsWatch is the resolver for the clusterCachedDataEventsWatch field — one
-// ClusterCache's cached Kubernetes Events as a delta watch, backing the dashboard's
+// ClusterCachedDataEventCollectionWatch is the resolver for the clusterCachedDataEventCollectionWatch field — one
+// ClusterCache's cached Kubernetes Events as a collection watch, backing the dashboard's
 // events table.
-func (r *subscriptionResolver) ClusterCachedDataEventsWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCachedDataEventWatchFrame, error) {
-	stream, err := r.ClusterSvc.CachedData().WatchEvents(ctx, id, cacheID)
+func (r *subscriptionResolver) ClusterCachedDataEventCollectionWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID) (<-chan *cluster.ClusterCachedDataEventCollectionWatchFrame, error) {
+	stream, err := r.ClusterSvc.CachedData().WatchEventCollection(ctx, id, cacheID)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, stream.Frames, stream.Err), nil
+	return subscriptionStream(ctx, stream.Frames, stream.Err), nil
 }
 
-// ClusterCachedDataObjectsWatch is the resolver for the clusterCachedDataObjectsWatch field — one
-// kind's cached objects as a delta watch, backing the dashboard's per-kind tables.
-func (r *subscriptionResolver) ClusterCachedDataObjectsWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID, apiVersion string, resource string) (<-chan *cluster.ClusterCachedDataObjectWatchFrame, error) {
-	stream, err := r.ClusterSvc.CachedData().WatchObjects(ctx, id, cacheID, apiVersion, resource)
+// ClusterCachedDataObjectCollectionWatch is the resolver for the clusterCachedDataObjectCollectionWatch field — one
+// kind's cached objects as a collection watch, backing the dashboard's per-kind tables.
+func (r *subscriptionResolver) ClusterCachedDataObjectCollectionWatch(ctx context.Context, id apimeta.ClusterID, cacheID apimeta.ObjectID, apiVersion string, resource string) (<-chan *cluster.ClusterCachedDataObjectCollectionWatchFrame, error) {
+	stream, err := r.ClusterSvc.CachedData().WatchObjectCollection(ctx, id, cacheID, apiVersion, resource)
 	if err != nil {
 		return nil, err
 	}
-	return watchStream(ctx, stream.Frames, stream.Err), nil
+	return subscriptionStream(ctx, stream.Frames, stream.Err), nil
 }
 
-// ChatsWatch is the resolver for the chatsWatch field.
-func (r *subscriptionResolver) ChatsWatch(ctx context.Context) (<-chan *chat.ChatWatchFrame, error) {
-	st, err := r.ChatSvc.WatchList(ctx)
+// ChatCollectionWatch is the resolver for the chatCollectionWatch field.
+func (r *subscriptionResolver) ChatCollectionWatch(ctx context.Context) (<-chan *chat.ChatCollectionWatchFrame, error) {
+	st, err := r.ChatSvc.WatchCollection(ctx)
 	if err != nil {
 		return nil, chatErr(err)
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// ChatMessagesWatch is the resolver for the chatMessagesWatch field.
-func (r *subscriptionResolver) ChatMessagesWatch(ctx context.Context, chatID apimeta.ChatID) (<-chan *chat.ChatMessageWatchFrame, error) {
-	st, err := r.ChatSvc.WatchMessages(ctx, chatID)
+// ChatMessageCollectionWatch is the resolver for the chatMessageCollectionWatch field.
+func (r *subscriptionResolver) ChatMessageCollectionWatch(ctx context.Context, chatID apimeta.ChatID) (<-chan *chat.ChatMessageCollectionWatchFrame, error) {
+	st, err := r.ChatSvc.WatchMessageCollection(ctx, chatID)
 	if err != nil {
 		return nil, chatErr(err)
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// MemoriesWatch is the resolver for the memoriesWatch field.
-func (r *subscriptionResolver) MemoriesWatch(ctx context.Context, clusterID apimeta.ClusterID) (<-chan *memory.MemoryWatchFrame, error) {
-	st, err := r.MemorySvc.Watch(ctx, clusterID)
+// MemoryCollectionWatch is the resolver for the memoryCollectionWatch field.
+func (r *subscriptionResolver) MemoryCollectionWatch(ctx context.Context, clusterID apimeta.ClusterID) (<-chan *memory.MemoryCollectionWatchFrame, error) {
+	st, err := r.MemorySvc.WatchCollectionByCluster(ctx, clusterID)
 	if err != nil {
 		return nil, memoryErr(err)
 	}
-	return watchStream(ctx, st.Frames, st.Err), nil
+	return subscriptionStream(ctx, st.Frames, st.Err), nil
 }
 
-// MemoryCountsWatch is the resolver for the memoryCountsWatch field.
-func (r *subscriptionResolver) MemoryCountsWatch(ctx context.Context) (<-chan []*model.MemoryCount, error) {
+// MemoryCountsStateWatch is the resolver for the memoryCountsStateWatch field.
+func (r *subscriptionResolver) MemoryCountsStateWatch(ctx context.Context) (<-chan []*model.MemoryCount, error) {
 	st, err := r.MemorySvc.WatchCounts(ctx)
 	if err != nil {
 		return nil, memoryErr(err)
 	}
-	return mapStream(ctx, st.Frames, func() { recordWatchFailure(ctx, st.Err()) }, memoryCountsOf), nil
+	return mapSubscription(ctx, st.Frames, func() { recordSubscriptionFailure(ctx, st.Err()) }, memoryCountsOf), nil
 }
 
-// LogsFollow is the resolver for the logsFollow field. Its stream's Err is filed
-// on teardown as watchStream files it, so a failed follow reaches the client as
-// watchFailed, never as a graceful end.
-func (r *subscriptionResolver) LogsFollow(ctx context.Context, id apimeta.ClusterID, request model.LogsFollowInput) (<-chan *model.LogsFollowFrame, error) {
-	resp, err := r.Logs.Follow(ctx, id, followRequestOf(request))
+// LogsTail is the resolver for the logsTail field. Its stream's Err is filed
+// on teardown as subscriptionStream files it, so a failed tail reaches the client as
+// subscriptionFailed, never as a graceful end.
+func (r *subscriptionResolver) LogsTail(ctx context.Context, id apimeta.ClusterID, request model.LogsTailInput) (<-chan *model.LogsTailFrame, error) {
+	resp, err := r.Logs.TailFromCursor(ctx, id, tailRequestOf(request))
 	if err != nil {
 		return nil, logsErr(err)
 	}
 	st := resp.Frames
-	return mapStream(ctx, st.Frames, func() { recordWatchFailure(ctx, st.Err()) }, frameOf), nil
+	return mapSubscription(ctx, st.Frames, func() { recordSubscriptionFailure(ctx, st.Err()) }, frameOf), nil
 }
 
-// SandboxExecutablesWatch is the resolver for the sandboxExecutablesWatch field: the
-// probe's state and the settings' registered tools, each a current-on-subscribe
-// receiver, folded into one report on either's change. A machine with no
-// sandbox answers one empty report.
-func (r *subscriptionResolver) SandboxExecutablesWatch(ctx context.Context) (<-chan *model.SandboxExecutablesReport, error) {
+// SandboxExecutablesStateWatch is the resolver for the sandboxExecutablesStateWatch field: the
+// probe's state, a current-on-subscribe receiver, and the registered
+// executables, read once and again on each ping, folded into one report on
+// either's change. A read that fails ends the watch with its reason. A machine
+// with no sandbox answers one empty report.
+func (r *subscriptionResolver) SandboxExecutablesStateWatch(ctx context.Context) (<-chan *model.SandboxExecutablesReport, error) {
 	out := make(chan *model.SandboxExecutablesReport)
 	send := func(report *model.SandboxExecutablesReport) bool {
 		select {
@@ -1189,14 +1095,26 @@ func (r *subscriptionResolver) SandboxExecutablesWatch(ctx context.Context) (<-c
 		}()
 		return out, nil
 	}
-	probe, settings := r.Executables.WatchProbe(), r.Settings.Subscribe()
+	// Listened for before the first read, since a change notification sends nothing on
+	// subscribe.
+	probe, pings := r.Executables.WatchProbeState(), r.Settings.ListenForExecutableChanges()
 	go func() {
 		defer close(out)
 		defer probe.Close()
-		defer settings.Close()
+		defer pings.Close()
+		read := func() ([]settings.Executable, error) {
+			registered, err := r.Settings.Executables(ctx)
+			if err != nil {
+				recordSubscriptionFailure(ctx, fmt.Errorf("read the executables: %w", err))
+			}
+			return registered, err
+		}
 		var state bash.ProbeState
-		registered := r.registeredExecutables()
-		probeC, settingsC := probe.Chan(), settings.Chan()
+		registered, err := read()
+		if err != nil {
+			return
+		}
+		probeC, pingsC := probe.Chan(), pings.Chan()
 		for {
 			select {
 			case <-ctx.Done():
@@ -1206,11 +1124,13 @@ func (r *subscriptionResolver) SandboxExecutablesWatch(ctx context.Context) (<-c
 					return
 				}
 				state = st
-			case s, ok := <-settingsC:
-				if !ok { // coverage:ignore the settings store never closes its hub
+			case _, ok := <-pingsC:
+				if !ok { // coverage:ignore only the database closing under a subscriber
 					return
 				}
-				registered = s.Executables
+				if registered, err = read(); err != nil {
+					return
+				}
 			}
 			report := &model.SandboxExecutablesReport{Probing: state.Probing, Probes: state.Probes, Executables: sandboxExecutablesOf(bash.ReportOver(state.Last, registered))}
 			if !send(report) { // coverage:ignore only the subscriber leaving while a report is in flight
@@ -1221,25 +1141,44 @@ func (r *subscriptionResolver) SandboxExecutablesWatch(ctx context.Context) (<-c
 	return out, nil
 }
 
-// SandboxFoldersWatch is the resolver for the sandboxFoldersWatch field: the
-// folders, read again on each settings value and each ping of the chat's
-// grants. The settings receiver is current-on-subscribe, so its first value
-// sends the first frame. With no chat, nothing pings the grants.
-func (r *subscriptionResolver) SandboxFoldersWatch(ctx context.Context, chatID *apimeta.ChatID) (<-chan *model.SandboxFolders, error) {
+// SandboxFoldersStateWatch is the resolver for the sandboxFoldersStateWatch field: the
+// folders, read once, then again on each save of the PATH or read of the
+// shell, each write of the always grants and each change to the chat's grants.
+// No change notification sends anything on subscribe, so the first frame is read
+// before any. With no chat, nothing notifies of the grants. A read that fails ends the watch
+// with its reason, so the client reconnects and reads again.
+func (r *subscriptionResolver) SandboxFoldersStateWatch(ctx context.Context, chatID *apimeta.ChatID) (<-chan *model.SandboxFolders, error) {
 	chat := valueOf(chatID)
-	settings, grants := r.Settings.Subscribe(), r.ChatSvc.WatchGrants(chat)
+	// Subscribed before the first read, so a write between the two is not
+	// missed.
+	path, always, grants := r.Settings.ListenForSandboxPathChanges(), r.Settings.ListenForPermissionChanges(), r.ChatSvc.ListenForGrantChanges(chat)
 	out := make(chan *model.SandboxFolders)
 	go func() {
 		defer close(out)
-		defer settings.Close()
+		defer path.Close()
+		defer always.Close()
 		defer grants.Close()
-		settingsC, grantsC := settings.Chan(), grants.Chan()
+		pathC, alwaysC, grantsC := path.Chan(), always.Chan(), grants.Chan()
 		for {
+			folders, err := r.sandboxFolders(ctx, chat)
+			if err != nil {
+				recordSubscriptionFailure(ctx, fmt.Errorf("read the sandbox folders: %w", err))
+				return
+			}
+			select {
+			case out <- folders:
+			case <-ctx.Done(): // coverage:ignore only the subscriber leaving while a value is in flight
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case _, ok := <-settingsC:
-				if !ok { // coverage:ignore the settings store never closes its hub
+			case _, ok := <-pathC:
+				if !ok { // coverage:ignore only the database closing under a subscriber
+					return
+				}
+			case _, ok := <-alwaysC:
+				if !ok { // coverage:ignore only the database closing under a subscriber
 					return
 				}
 			case _, ok := <-grantsC:
@@ -1247,85 +1186,80 @@ func (r *subscriptionResolver) SandboxFoldersWatch(ctx context.Context, chatID *
 					return
 				}
 			}
-			select {
-			case out <- r.sandboxFolders(ctx, chat):
-			case <-ctx.Done(): // coverage:ignore only the subscriber leaving while a value is in flight
-				return
-			}
 		}
 	}()
 	return out, nil
 }
 
-// SandboxConsoleWatch is the resolver for the sandboxConsoleWatch field: the
+// SandboxConsoleStateWatch is the resolver for the sandboxConsoleStateWatch field: the
 // console's receiver is current-on-subscribe, so its first value sends the
 // first frame. With no shell, one empty frame.
-func (r *subscriptionResolver) SandboxConsoleWatch(ctx context.Context) (<-chan *model.SandboxConsole, error) {
+func (r *subscriptionResolver) SandboxConsoleStateWatch(ctx context.Context) (<-chan *model.SandboxConsole, error) {
 	frameOf := func(run *bash.ConsoleRun) *model.SandboxConsole {
 		return &model.SandboxConsole{Run: sandboxConsoleRunOf(run)}
 	}
 	if r.Console == nil {
 		none := make(chan *bash.ConsoleRun, 1)
 		none <- nil
-		return mapStream(ctx, none, func() {}, frameOf), nil
+		return mapSubscription(ctx, none, func() {}, frameOf), nil
 	}
-	rx := r.Console.WatchConsole()
-	return mapStream(ctx, rx.Chan(), rx.Close, frameOf), nil
+	rx := r.Console.WatchConsoleState()
+	return mapSubscription(ctx, rx.Chan(), rx.Close, frameOf), nil
 }
 
 // AuthStateWatch is the resolver for the authStateWatch field; the stream is
 // current-on-subscribe, so its first value IS the snapshot.
 func (r *subscriptionResolver) AuthStateWatch(ctx context.Context) (<-chan *connectors.State, error) {
-	states, cancel := r.Auth.Subscribe()
-	return mapStream(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
+	states, cancel := r.Auth.WatchState()
+	return mapSubscription(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
 }
 
-// ChatGPTConnectionWatch is the resolver for the chatGPTConnectionWatch field.
-func (r *subscriptionResolver) ChatGPTConnectionWatch(ctx context.Context) (<-chan *connectors.State, error) {
-	states, cancel := r.ChatGPT.Subscribe()
-	return mapStream(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
+// ChatGPTConnectionStateWatch is the resolver for the chatGPTConnectionStateWatch field.
+func (r *subscriptionResolver) ChatGPTConnectionStateWatch(ctx context.Context) (<-chan *connectors.State, error) {
+	states, cancel := r.ChatGPT.WatchState()
+	return mapSubscription(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
 }
 
-// OpenRouterConnectionWatch is the resolver for the openRouterConnectionWatch field.
-func (r *subscriptionResolver) OpenRouterConnectionWatch(ctx context.Context) (<-chan *connectors.State, error) {
-	states, cancel := r.OpenRouter.Subscribe()
-	return mapStream(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
+// OpenRouterConnectionStateWatch is the resolver for the openRouterConnectionStateWatch field.
+func (r *subscriptionResolver) OpenRouterConnectionStateWatch(ctx context.Context) (<-chan *connectors.State, error) {
+	states, cancel := r.OpenRouter.WatchState()
+	return mapSubscription(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
 }
 
-// GitHubConnectionWatch is the resolver for the gitHubConnectionWatch field.
-func (r *subscriptionResolver) GitHubConnectionWatch(ctx context.Context) (<-chan *connectors.State, error) {
-	states, cancel := r.GitHub.Subscribe()
-	return mapStream(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
+// GitHubConnectionStateWatch is the resolver for the gitHubConnectionStateWatch field.
+func (r *subscriptionResolver) GitHubConnectionStateWatch(ctx context.Context) (<-chan *connectors.State, error) {
+	states, cancel := r.GitHub.WatchState()
+	return mapSubscription(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
 }
 
-// GoogleConnectionWatch is the resolver for the googleConnectionWatch field.
-func (r *subscriptionResolver) GoogleConnectionWatch(ctx context.Context) (<-chan *connectors.State, error) {
-	states, cancel := r.Google.Subscribe()
-	return mapStream(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
+// GoogleConnectionStateWatch is the resolver for the googleConnectionStateWatch field.
+func (r *subscriptionResolver) GoogleConnectionStateWatch(ctx context.Context) (<-chan *connectors.State, error) {
+	states, cancel := r.Google.WatchState()
+	return mapSubscription(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
 }
 
-// AWSConnectionWatch is the resolver for the awsConnectionWatch field.
-func (r *subscriptionResolver) AWSConnectionWatch(ctx context.Context) (<-chan *connectors.State, error) {
-	states, cancel := r.AWS.Subscribe()
-	return mapStream(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
+// AWSConnectionStateWatch is the resolver for the awsConnectionStateWatch field.
+func (r *subscriptionResolver) AWSConnectionStateWatch(ctx context.Context) (<-chan *connectors.State, error) {
+	states, cancel := r.AWS.WatchState()
+	return mapSubscription(ctx, states, cancel, func(s connectors.State) *connectors.State { return &s }), nil
 }
 
-// ModelsWatch is the resolver for the modelsWatch field.
-func (r *subscriptionResolver) ModelsWatch(ctx context.Context) (<-chan []*model.Model, error) {
-	frames, cancel := r.LLMSvc.Subscribe()
-	return mapStream(ctx, frames, cancel, modelsOf), nil
+// ModelsStateWatch is the resolver for the modelsStateWatch field.
+func (r *subscriptionResolver) ModelsStateWatch(ctx context.Context) (<-chan []*model.Model, error) {
+	frames, cancel := r.LLMSvc.WatchProvidersState()
+	return mapSubscription(ctx, frames, cancel, modelsOf), nil
 }
 
-// ProviderCredentialsWatch is the resolver for the providerCredentialsWatch field.
-func (r *subscriptionResolver) ProviderCredentialsWatch(ctx context.Context) (<-chan []*providercredentials.State, error) {
-	states, cancel := r.ProviderCredentials.Subscribe()
-	return mapStream(ctx, states, cancel, ptrSlice[providercredentials.State]), nil
+// ProviderCredentialsStateWatch is the resolver for the providerCredentialsStateWatch field.
+func (r *subscriptionResolver) ProviderCredentialsStateWatch(ctx context.Context) (<-chan []*providercredentials.State, error) {
+	states, cancel := r.ProviderCredentials.WatchCredentialsState()
+	return mapSubscription(ctx, states, cancel, ptrSlice[providercredentials.State]), nil
 }
 
-// ToolSettingsWatch is the resolver for the toolSettingsWatch field.
-func (r *subscriptionResolver) ToolSettingsWatch(ctx context.Context) (<-chan []*toolsettings.Setting, error) {
-	settings, cancel := r.Resolver.ToolSettings.Subscribe()
-	return mapStream(ctx, settings, cancel, ptrSlice[toolsettings.Setting]), nil
+// ToolSettingsStateWatch is the resolver for the toolSettingsStateWatch field.
+func (r *subscriptionResolver) ToolSettingsStateWatch(ctx context.Context) (<-chan []*toolsettings.Setting, error) {
+	settings, cancel := r.Resolver.ToolSettings.WatchSettingsState()
+	return mapSubscription(ctx, settings, cancel, ptrSlice[toolsettings.Setting]), nil
 }
 
 // Status is the resolver for the status field: null for a call the provider
@@ -1387,6 +1321,12 @@ func (r *Resolver) OpenRouterConnection() OpenRouterConnectionResolver {
 	return &openRouterConnectionResolver{r}
 }
 
+// PermissionAction returns PermissionActionResolver implementation.
+func (r *Resolver) PermissionAction() PermissionActionResolver { return &permissionActionResolver{r} }
+
+// PermissionRule returns PermissionRuleResolver implementation.
+func (r *Resolver) PermissionRule() PermissionRuleResolver { return &permissionRuleResolver{r} }
+
 // ProviderCredentialState returns ProviderCredentialStateResolver implementation.
 func (r *Resolver) ProviderCredentialState() ProviderCredentialStateResolver {
 	return &providerCredentialStateResolver{r}
@@ -1416,6 +1356,8 @@ type (
 	googleConnectionResolver        struct{ *Resolver }
 	mutationResolver                struct{ *Resolver }
 	openRouterConnectionResolver    struct{ *Resolver }
+	permissionActionResolver        struct{ *Resolver }
+	permissionRuleResolver          struct{ *Resolver }
 	providerCredentialStateResolver struct{ *Resolver }
 	queryResolver                   struct{ *Resolver }
 	subscriptionResolver            struct{ *Resolver }

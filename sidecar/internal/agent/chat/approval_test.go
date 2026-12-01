@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -53,9 +52,9 @@ func awaitToolCall(t *testing.T, s *service, chatID ChatID, id MessageID, status
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, chatID)
+	st, err := s.WatchMessageCollection(ctx, chatID)
 	require.NoError(t, err)
-	f := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	f := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		if f.Message == nil || f.Message.ID != id {
 			return false
 		}
@@ -1016,11 +1015,11 @@ func TestAWaitingAgentMarksItsChat(t *testing.T) {
 	subagentFake(s, "List the pods.").SetToolCalls(bashCall("kubectl get pods"))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	list, err := s.WatchList(ctx)
+	list, err := s.WatchCollection(ctx)
 	require.NoError(t, err)
 
 	msg := send(t, s, nil, "k", "which pods?")
-	awaitFrame(t, list.Frames, func(f ChatWatchFrame) bool {
+	awaitFrame(t, list.Frames, func(f ChatCollectionWatchFrame) bool {
 		return f.Chat != nil && f.Chat.ID == msg.ChatID && f.Chat.AwaitingApproval
 	})
 	awaitSettled(t, s, msg.ChatID, msg.ID)
@@ -1028,7 +1027,7 @@ func TestAWaitingAgentMarksItsChat(t *testing.T) {
 
 	_, err = s.StopBackgroundTask(t.Context(), ToolCallID(taskRows(t, s.db)[0].toolCallID))
 	require.NoError(t, err)
-	awaitFrame(t, list.Frames, func(f ChatWatchFrame) bool {
+	awaitFrame(t, list.Frames, func(f ChatCollectionWatchFrame) bool {
 		return f.Chat != nil && f.Chat.ID == msg.ChatID && !f.Chat.AwaitingApproval
 	})
 }
@@ -1045,16 +1044,16 @@ func TestAStrandedWaitClearsTheChatsMark(t *testing.T) {
 	setRunStatus(t, db, turn.Run, RunWaitingApproval)
 	require.NoError(t, db.Close())
 
-	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	list, err := s.WatchList(ctx)
+	list, err := s.WatchCollection(ctx)
 	require.NoError(t, err)
-	awaitFrame(t, list.Frames, func(f ChatWatchFrame) bool { return f.Chat != nil && f.Chat.AwaitingApproval })
+	awaitFrame(t, list.Frames, func(f ChatCollectionWatchFrame) bool { return f.Chat != nil && f.Chat.AwaitingApproval })
 	startPrepared(t, s)
 
-	awaitFrame(t, list.Frames, func(f ChatWatchFrame) bool {
+	awaitFrame(t, list.Frames, func(f ChatCollectionWatchFrame) bool {
 		return f.Chat != nil && f.Chat.ID == c.ID && !f.Chat.AwaitingApproval
 	})
 }
@@ -1062,12 +1061,12 @@ func TestAStrandedWaitClearsTheChatsMark(t *testing.T) {
 // deleteX is the action the chat tests' writer asks.
 var deleteX = tools.ActionRequest{
 	Action: permissions.Action{
-		Class: permissions.UpstreamWrite, Context: "dev", Namespace: "web", Verb: "delete", Group: "core", Kind: "pods", Name: "x",
-		Summary: "Delete pods/x in web on dev",
+		Principal: permissions.Chat, Target: permissions.Kubernetes, AccessLevel: permissions.Write, Scope: "1/web", AccountName: "dev",
+		Operation: "delete", Resource: "pods", Name: "x", Summary: "Delete pods/x in web on dev",
 	},
 	Grantable:   true,
 	CommandRule: "Allow delete of core pods in dev / web for this command",
-	ChatRule:    "Allow cluster writes in dev / web",
+	ChatRule:    "Allow writes in dev / web",
 	Write: &tools.ClusterWrite{
 		Method: "DELETE", Path: "/api/v1/namespaces/web/pods/x?dryRun=All", ContentType: "application/json",
 		Body: `{"propagationPolicy":"Background"}`,
@@ -1127,9 +1126,9 @@ func awaitWrite(t *testing.T, s *service, msg ChatMessage, status ApprovalStatus
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, msg.ChatID)
+	st, err := s.WatchMessageCollection(ctx, msg.ChatID)
 	require.NoError(t, err)
-	f := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	f := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		if f.Message == nil || f.Message.ID != msg.ID {
 			return false
 		}
@@ -1356,8 +1355,8 @@ type recorderTool struct {
 // allowedPatch is the action a recorderTool records allowed.
 var allowedPatch = tools.ActionRequest{
 	Action: permissions.Action{
-		Class: permissions.UpstreamWrite, Context: "dev", Namespace: "web", Verb: "patch", Group: "core", Kind: "configmaps", Name: "c",
-		Summary: "Patch configmaps/c in web on dev",
+		Principal: permissions.Chat, Target: permissions.Kubernetes, AccessLevel: permissions.Write, Scope: "1/web", AccountName: "dev",
+		Operation: "patch", Resource: "configmaps", Name: "c", Summary: "Patch configmaps/c in web on dev",
 	},
 	Write: &tools.ClusterWrite{
 		Method: "PATCH", Path: "/api/v1/namespaces/web/configmaps/c", ContentType: "application/merge-patch+json", Body: `{}`,
@@ -1367,7 +1366,7 @@ var allowedPatch = tools.ActionRequest{
 func (r recorderTool) Run(ctx context.Context, rt tools.Runtime, _ json.RawMessage) (string, bool) {
 	err := rt.ActionAsker.Record(ctx, allowedPatch, permissions.Allowed, "auto mode")
 	if err == nil {
-		err = rt.ActionAsker.Record(ctx, deleteX, permissions.Denied, "this context is read-only")
+		err = rt.ActionAsker.Record(ctx, deleteX, permissions.Denied, "this cluster is read-only")
 	}
 	<-r.hold
 	if err != nil {
@@ -1395,7 +1394,7 @@ func TestARecordedWriteNeedsNoWait(t *testing.T) {
 	assert.Equal(t, "auto mode", *writes[0].Reason)
 	assert.Empty(t, writes[0].Write.Body, "a recorded write waits on nobody, so its body is not served")
 	assert.Equal(t, ApprovalRefused, writes[1].Approval.Status)
-	assert.Equal(t, "this context is read-only", *writes[1].Reason)
+	assert.Equal(t, "this cluster is read-only", *writes[1].Reason)
 	assert.Equal(t, []approvalRow{{status: ApprovalAllowed, decided: true}, {status: ApprovalRefused, decided: true}}, approvalRows(t, s.db))
 	assert.Equal(t, RunRunning, runStatusOf(t, s.db, msg.RunID))
 
@@ -1571,7 +1570,7 @@ func startTwoRequests(t *testing.T, w twoRequestsTool) (*service, ChatMessage, f
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	msg := send(t, s, nil, "1", "hi")
-	st, err := s.WatchMessages(ctx, msg.ChatID)
+	st, err := s.WatchMessageCollection(ctx, msg.ChatID)
 	require.NoError(t, err)
 	withN := func(n int) <-chan ChatMessage {
 		out := make(chan ChatMessage, 1)
@@ -1618,7 +1617,7 @@ func TestTwoProxiesAskOneAtATime(t *testing.T) {
 	t.Parallel()
 
 	cloud := tools.ActionRequest{
-		Action: permissions.Action{Target: permissions.AWS, Class: permissions.UpstreamWrite, Summary: "AWS: call ec2:X"},
+		Action: permissions.Action{Target: permissions.AWS, AccessLevel: permissions.Write, Once: true, Summary: "AWS: call ec2:X"},
 		Cloud:  &tools.CloudRequest{Host: "ec2.amazonaws.com", Method: "POST", Path: "/"},
 	}
 	second := make(chan struct{})
@@ -1701,8 +1700,8 @@ func TestOnceWritesTheDurationAndNoRule(t *testing.T) {
 
 	assert.Equal(t, "true once", toolCallsOf(t, msg)[0].Output)
 	assert.Equal(t, map[ApprovalStatus][]string{ApprovalApproved: {"once"}}, durations(t, s.db))
-	assert.Empty(t, s.grantsFor(t.Context(), msg.ChatID))
-	assert.Empty(t, s.settings.Get().Permissions.Rules)
+	assert.Empty(t, s.chatRules(t.Context(), msg.ChatID))
+	assert.Empty(t, storedAlwaysRules(t, s))
 }
 
 // A denial is nobody's choice of how long: it records no duration.
@@ -1741,7 +1740,7 @@ func TestAnUngrantableActionTakesOnceOrDenyAlone(t *testing.T) {
 	t.Parallel()
 
 	destructive := deleteX
-	destructive.Action.Class, destructive.Grantable = permissions.Destructive, false
+	destructive.Action.AccessLevel, destructive.Grantable = permissions.Destructive, false
 	destructive.CommandRule, destructive.ChatRule = "", ""
 	s := startWriter(t, writerTool{request: &destructive})
 	msg := send(t, s, nil, "1", "hi")
@@ -1757,25 +1756,43 @@ func TestAnUngrantableActionTakesOnceOrDenyAlone(t *testing.T) {
 	assert.Equal(t, "true once", toolCallsOf(t, settled)[0].Output)
 }
 
-// A cloud platform's action takes Once or Deny alone even when marked
-// grantable: a rule is always a cluster's.
-func TestACloudPlatformsActionTakesOnceOrDenyAlone(t *testing.T) {
+// awsStart is a grantable AWS change, as the proxy asks it.
+var awsStart = tools.ActionRequest{
+	Action: permissions.Action{
+		Principal: permissions.Chat, Target: permissions.AWS, AccessLevel: permissions.Write, Scope: "123456789012/eu-west-1",
+		AccountName: "123456789012", Service: "ec2", Operation: "StartInstances", Summary: "AWS: call ec2:StartInstances",
+	},
+	Grantable:   true,
+	CommandRule: `Allow StartInstances of ec2 "" in AWS 123456789012 / eu-west-1 for this command`,
+	ChatRule:    "Allow writes in AWS 123456789012 / eu-west-1",
+	Cloud:       &tools.CloudRequest{Host: "ec2.eu-west-1.amazonaws.com", Method: "POST", Path: "/"},
+}
+
+// A grantable cloud platform's action takes every duration, as a cluster's
+// does: Chat writes its rule as one of the chat's, Always into the settings.
+func TestAGrantableCloudActionTakesEveryDuration(t *testing.T) {
 	t.Parallel()
 
-	cloud := deleteX
-	cloud.Action.Target = permissions.AWS
-	s := startWriter(t, writerTool{request: &cloud})
-	msg := send(t, s, nil, "1", "hi")
-	id := toolCallsOf(t, awaitWrite(t, s, msg, ApprovalPending))[0].SandboxActions[0].Approval.ID
+	want := permissions.GrantRule(awsStart.Action)
 
-	for _, d := range []ApprovalDecision{DecisionCommand, DecisionChat, DecisionAlways} {
-		ok, err := s.Approve(t.Context(), id, d)
-		assert.ErrorIs(t, err, ErrBadRequest, d)
-		assert.False(t, ok)
-	}
-	approve(t, s, id, true)
-	settled := awaitSettled(t, s, msg.ChatID, msg.ID)
-	assert.Equal(t, "true once", toolCallsOf(t, settled)[0].Output)
+	s := startWriter(t, writerTool{request: &awsStart})
+	s, msg := askWith(t, s, DecisionChat)
+	got := s.chatRules(t.Context(), msg.ChatID)
+	require.Len(t, got, 1)
+	want.ID = got[0].ID
+	assert.Equal(t, want, got[0])
+
+	s = startWriter(t, writerTool{request: &awsStart})
+	_, _ = askWith(t, s, DecisionAlways)
+	rules := storedAlwaysRules(t, s)
+	require.Len(t, rules, 1)
+	want.ID = rules[0].ID
+	assert.Equal(t, want, rules[0])
+
+	s = startWriter(t, writerTool{request: &awsStart})
+	s, msg = askWith(t, s, DecisionCommand)
+	assert.Equal(t, "true command", toolCallsOf(t, msg)[0].Output)
+	assert.Empty(t, s.chatRules(t.Context(), msg.ChatID))
 }
 
 // Command approves with command and writes no rule: the proxy keeps it for the
@@ -1787,15 +1804,23 @@ func TestCommandWritesNoRule(t *testing.T) {
 
 	assert.Equal(t, "true command", toolCallsOf(t, msg)[0].Output)
 	assert.Equal(t, map[ApprovalStatus][]string{ApprovalApproved: {"command"}}, durations(t, s.db))
-	assert.Empty(t, s.grantsFor(t.Context(), msg.ChatID))
-	assert.Empty(t, s.settings.Get().Permissions.Rules)
+	assert.Empty(t, s.chatRules(t.Context(), msg.ChatID))
+	assert.Empty(t, storedAlwaysRules(t, s))
 }
 
-// grantRows is how many chat_grants rows there are.
-func grantRows(t *testing.T, db *appdb.DB) int {
+// storedAlwaysRules is the always rules as stored.
+func storedAlwaysRules(t *testing.T, s *service) []permissions.Rule {
+	t.Helper()
+	rules, err := s.settings.Rules(t.Context())
+	require.NoError(t, err)
+	return rules
+}
+
+// chatRuleRows is how many permission_rules rows are a chat's.
+func chatRuleRows(t *testing.T, db *appdb.DB) int {
 	t.Helper()
 	var n int
-	require.NoError(t, db.Read.QueryRow(`SELECT COUNT(*) FROM chat_grants`).Scan(&n))
+	require.NoError(t, db.Read.QueryRow(`SELECT COUNT(*) FROM permission_rules WHERE chat_id IS NOT NULL`).Scan(&n))
 	return n
 }
 
@@ -1806,13 +1831,13 @@ func TestChatWritesAGrantBeforeTheDecisionLands(t *testing.T) {
 
 	var s *service
 	seen := make(chan int, 1)
-	s = startWriter(t, writerTool{after: func() { seen <- grantRows(t, s.db) }})
+	s = startWriter(t, writerTool{after: func() { seen <- chatRuleRows(t, s.db) }})
 	s, msg := askWith(t, s, DecisionChat)
 
 	assert.Equal(t, 1, testutil.Recv(t, seen, "the rows when the answer arrived"))
 	assert.Equal(t, "true chat", toolCallsOf(t, msg)[0].Output)
 	want := permissions.GrantRule(deleteX.Action)
-	got := s.grantsFor(t.Context(), msg.ChatID)
+	got := s.chatRules(t.Context(), msg.ChatID)
 	require.Len(t, got, 1)
 	want.ID = got[0].ID
 	assert.Equal(t, []permissions.Rule{want}, got)
@@ -1827,13 +1852,13 @@ func TestAlwaysWritesTheRuleIntoTheSettings(t *testing.T) {
 	s, msg := askOnce(t, DecisionAlways)
 
 	assert.Equal(t, "true always", toolCallsOf(t, msg)[0].Output)
-	rules := s.settings.Get().Permissions.Rules
+	rules := storedAlwaysRules(t, s)
 	require.Len(t, rules, 1)
 	assert.NotEmpty(t, rules[0].ID)
 	want := permissions.GrantRule(deleteX.Action)
 	want.ID = rules[0].ID
 	assert.Equal(t, want, rules[0])
-	assert.Zero(t, grantRows(t, s.db))
+	assert.Zero(t, chatRuleRows(t, s.db))
 	assert.Equal(t, map[ApprovalStatus][]string{ApprovalApproved: {"always"}}, durations(t, s.db))
 }
 
@@ -1853,8 +1878,8 @@ func TestARuleAlreadyHeldIsWrittenOnce(t *testing.T) {
 		settled := awaitSettled(t, s, second.ChatID, second.ID)
 
 		assert.Equal(t, "true "+string(d), toolCallsOf(t, settled)[0].Output)
-		assert.Len(t, s.grantsFor(t.Context(), first.ChatID), map[ApprovalDecision]int{DecisionChat: 1, DecisionAlways: 0}[d], d)
-		assert.Len(t, s.settings.Get().Permissions.Rules, map[ApprovalDecision]int{DecisionChat: 0, DecisionAlways: 1}[d], d)
+		assert.Len(t, s.chatRules(t.Context(), first.ChatID), map[ApprovalDecision]int{DecisionChat: 1, DecisionAlways: 0}[d], d)
+		assert.Len(t, storedAlwaysRules(t, s), map[ApprovalDecision]int{DecisionChat: 0, DecisionAlways: 1}[d], d)
 	}
 }
 
@@ -1876,28 +1901,21 @@ func askWith(t *testing.T, s *service, d ApprovalDecision) (*service, ChatMessag
 	return s, awaitSettled(t, s, msg.ChatID, msg.ID)
 }
 
-// While the settings hold rules Kstack cannot read, Always is refused, nothing
-// is written, and the request still waits for Once.
-func TestAlwaysWaitsWhileTheRulesAreHeld(t *testing.T) {
+// An Always answer whose rule cannot be written is refused, and the request
+// still waits for Once.
+func TestAlwaysWaitsWhenItsRuleCannotBeWritten(t *testing.T) {
 	t.Parallel()
 
 	s := startWriter(t, writerTool{})
-	file := filepath.Join(t.TempDir(), "settings.json")
-	require.NoError(t, os.WriteFile(file, []byte(`{"permissions":{"rules":[{"id":"b","effect":"maybe","class":4}]}}`), 0o600))
-	held, err := settings.Open(file)
-	require.NoError(t, err)
-	s.settings = settings.NewService(held, nil, nil, "")
-	before, err := os.ReadFile(file)
-	require.NoError(t, err)
+	s.settings = settings.NewService(settingsStore(t, s.db), nil, nil, nil, "")
+	exec(t, s.db, `CREATE TRIGGER refuse_insert BEFORE INSERT ON permission_rules BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 
 	msg := send(t, s, nil, "1", "hi")
 	id := toolCallsOf(t, awaitWrite(t, s, msg, ApprovalPending))[0].SandboxActions[0].Approval.ID
 	ok, err := s.Approve(t.Context(), id, DecisionAlways)
-	assert.ErrorIs(t, err, settings.ErrHeld)
+	assert.ErrorContains(t, err, "refused")
 	assert.False(t, ok)
-	after, err := os.ReadFile(file)
-	require.NoError(t, err)
-	assert.Equal(t, before, after, "nothing is written")
+	assert.Empty(t, storedAlwaysRules(t, s), "nothing is written")
 
 	approve(t, s, id, true)
 	settled := awaitSettled(t, s, msg.ChatID, msg.ID)
@@ -2061,33 +2079,34 @@ func TestTheRecordSaysTheNetworkOnceTheCallRuns(t *testing.T) {
 // readDB is a Secret read's request, as the proxy asks it.
 var readDB = tools.ActionRequest{
 	Action: permissions.Action{
-		Class: permissions.SecretRead, Context: "dev", Namespace: "web", Verb: "get", Group: "core", Kind: "secrets", Name: "db",
-		Summary: "Show Secret db in web on dev",
+		Principal: permissions.Chat, Target: permissions.Kubernetes, AccessLevel: permissions.DataRead, Scope: "1/web", AccountName: "dev",
+		Operation: "get", Resource: "secrets", Name: "db", Summary: "Show Secret db in web on dev",
 	},
 	Grantable:   true,
 	CommandRule: "Allow get of core secrets in dev / web for this command",
-	ChatRule:    "Allow Secret reads in dev / web",
+	ChatRule:    "Allow data reads in dev / web",
 	Write:       &tools.ClusterWrite{Method: "GET", Path: "/api/v1/namespaces/web/secrets/db"},
 }
 
-// A Secret read's request is answered as any other: Chat writes the class 6
-// grant for its context and namespace as one of the chat's, and Always writes
-// it into the settings.
-func TestAChatAnswerWritesAClassSixGrant(t *testing.T) {
+// A Secret read's request is answered as any other: Chat writes the data
+// read grant for its cluster and namespace as one of the chat's, and Always
+// writes it into the settings.
+func TestAChatAnswerWritesADataReadGrant(t *testing.T) {
 	t.Parallel()
 
-	want := permissions.Rule{Effect: permissions.Allow, Class: permissions.SecretRead, Context: "dev", Namespace: "web"}
+	want := permissions.Rule{Effect: permissions.Allow, AccessLevel: permissions.DataRead, Principal: "*", Target: "kubernetes",
+		Scope: "1/web", Service: "*", Operation: "*", Resource: "*"}
 
 	s := startWriter(t, writerTool{request: &readDB})
 	s, msg := askWith(t, s, DecisionChat)
-	got := s.grantsFor(t.Context(), msg.ChatID)
+	got := s.chatRules(t.Context(), msg.ChatID)
 	require.Len(t, got, 1)
 	want.ID = got[0].ID
 	assert.Equal(t, want, got[0])
 
 	s = startWriter(t, writerTool{request: &readDB})
 	_, _ = askWith(t, s, DecisionAlways)
-	rules := s.settings.Get().Permissions.Rules
+	rules := storedAlwaysRules(t, s)
 	require.Len(t, rules, 1)
 	want.ID = rules[0].ID
 	assert.Equal(t, want, rules[0])

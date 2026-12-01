@@ -217,7 +217,7 @@ func startService(t *testing.T, dir string) *service {
 // tool box and lists.
 func startServiceWith(t *testing.T, dir string, llmSvc *llm.Service, clusterCards ClusterCards, box tools.Box, lists ToolLists) *service {
 	t.Helper()
-	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), llmSvc, clusterCards, nil, box, lists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), llmSvc, clusterCards, nil, box, lists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	startPrepared(t, s)
 	return s
@@ -229,7 +229,7 @@ func startServiceOn(t *testing.T, table []sqlstmt.Statement) *service {
 	t.Helper()
 	dir := t.TempDir()
 	db := openTestDB(t, dir)
-	s, err := newService(db, chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), &stubClusterCards{}, nil, testReaders, noLists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(db, chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), &stubClusterCards{}, nil, testReaders, noLists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	require.NoError(t, s.store.Close())
 	s.store = prepareTable(t, db, table)
@@ -345,29 +345,29 @@ func awaitFrame[T any](t *testing.T, frames <-chan T, want func(T) bool) T {
 }
 
 // collectSnapshot reads a messages watch up to its Bookmark.
-func collectSnapshot(t *testing.T, frames <-chan ChatMessageWatchFrame) []ChatMessage {
+func collectSnapshot(t *testing.T, frames <-chan ChatMessageCollectionWatchFrame) []ChatMessage {
 	t.Helper()
 	var out []ChatMessage
 	for {
 		f := testutil.Recv(t, frames, "a snapshot frame")
-		if f.Type == DeltaFrameBookmark {
+		if f.Type == CollectionWatchFrameBookmark {
 			return out
 		}
-		require.Equal(t, DeltaFrameAdded, f.Type)
+		require.Equal(t, CollectionWatchFrameAdded, f.Type)
 		out = append(out, *f.Message)
 	}
 }
 
 // collectChatSnapshot reads a list watch up to its Bookmark.
-func collectChatSnapshot(t *testing.T, frames <-chan ChatWatchFrame) []Chat {
+func collectChatSnapshot(t *testing.T, frames <-chan ChatCollectionWatchFrame) []Chat {
 	t.Helper()
 	var out []Chat
 	for {
 		f := testutil.Recv(t, frames, "a snapshot frame")
-		if f.Type == DeltaFrameBookmark {
+		if f.Type == CollectionWatchFrameBookmark {
 			return out
 		}
-		require.Equal(t, DeltaFrameAdded, f.Type)
+		require.Equal(t, CollectionWatchFrameAdded, f.Type)
 		out = append(out, *f.Chat)
 	}
 }
@@ -412,9 +412,9 @@ func awaitSettled(t *testing.T, s *service, chatID ChatID, id MessageID) ChatMes
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, chatID)
+	st, err := s.WatchMessageCollection(ctx, chatID)
 	require.NoError(t, err)
-	f := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	f := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.ID == id && !f.Message.Status.inFlight()
 	})
 	return *f.Message
@@ -435,9 +435,9 @@ func awaitLiveContent(t *testing.T, s *service, chatID ChatID) ChatMessage {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, chatID)
+	st, err := s.WatchMessageCollection(ctx, chatID)
 	require.NoError(t, err)
-	f := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	f := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.Role == RoleAssistant && f.Message.Content != emptyContent
 	})
 	return *f.Message
@@ -511,9 +511,9 @@ func awaitContent(t *testing.T, s *service, chatID ChatID, id MessageID, want ra
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, chatID)
+	st, err := s.WatchMessageCollection(ctx, chatID)
 	require.NoError(t, err)
-	f := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	f := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.ID == id && f.Message.Content == want
 	})
 	return *f.Message
@@ -756,44 +756,38 @@ func offered(req llm.Request) []string {
 	return out
 }
 
-// testSettings is a settings store over a file not yet written: every default.
 // grantable makes s a machine with a sandbox whose home is a fresh folder
-// holding a never-readable .ssh and a code/svc, and answers the home.
+// holding a never-readable .ssh and a code/svc, its settings over s's app.db,
+// and answers the home.
 func grantable(t *testing.T, s *service) string {
-	t.Helper()
-	return grantableWith(t, s, "")
-}
-
-// grantableWith is grantable over a settings.json holding settingsJSON, with
-// <home> in it spelled as the home and a / after it as the separator; "" for a
-// file not yet written.
-func grantableWith(t *testing.T, s *service, settingsJSON string) string {
 	t.Helper()
 	home := testutil.GrantableDir(t)
 	for _, d := range []string{".ssh", "code/svc"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(home, d), 0o755))
 	}
-	file := filepath.Join(t.TempDir(), "settings.json")
-	if settingsJSON != "" {
-		// Marshalled, since a Windows path's backslashes are escapes in JSON.
-		inJSON := func(s string) string { b, _ := json.Marshal(s); return string(b[1 : len(b)-1]) }
-		r := strings.NewReplacer("<home>/", inJSON(home+string(filepath.Separator)), "<home>", inJSON(home))
-		require.NoError(t, os.WriteFile(file, []byte(r.Replace(settingsJSON)), 0o600))
-	}
-	store, err := settings.Open(file)
-	require.NoError(t, err)
-	s.settings = settings.NewService(store, func() settings.Zones {
+	s.settings = settings.NewService(settingsStore(t, s.db), func() settings.Zones {
 		return settings.Zones{Never: []string{filepath.Join(home, ".ssh")}, Home: home, NoWrite: sandbox.NoWrite(home)}
-	}, nil, "")
-	s.sandboxStatus = sandbox.Status{Available: true}
+	}, nil, nil, "")
+	s.sandboxState = sandbox.State{Available: true}
 	return home
 }
 
+// testSettings is a settings service over a file not yet written and an
+// app.db of its own, holding the test clusters: every default.
 func testSettings(t *testing.T) *settings.Service {
 	t.Helper()
-	s, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	db := appdbtest.Open(t)
+	seedClusters(t, db, testClusterIDs...)
+	return settings.NewService(settingsStore(t, db), nil, nil, nil, "")
+}
+
+// settingsStore is a settings store over a file not yet written and db.
+func settingsStore(t *testing.T, db *appdb.DB) *settings.Store {
+	t.Helper()
+	store, err := settings.Open(db)
 	require.NoError(t, err)
-	return settings.NewService(s, nil, nil, "")
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store
 }
 
 // setToolEnabled turns the tool named name on or off, as Settings does.

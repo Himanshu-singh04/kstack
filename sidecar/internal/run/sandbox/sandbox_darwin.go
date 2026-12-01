@@ -30,6 +30,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 )
 
 // probeTimeout bounds the probe: its profile, and its sandboxed true under
@@ -38,11 +40,11 @@ const probeTimeout = 5 * time.Second
 
 // Probe answers Seatbelt, available when sandbox-exec runs true under the
 // profile a run with no cluster gets, or ctx's error when it ended first.
-func Probe(ctx context.Context) (*Sandbox, Status, error) {
+func Probe(ctx context.Context) (*Sandbox, State, error) {
 	s, status := probe(ctx, "/usr/bin/sandbox-exec", probeTimeout)
 	if err := ctx.Err(); err != nil {
 		_ = s.Close()
-		return nil, Status{}, err
+		return nil, State{}, err
 	}
 	return s, status, nil
 }
@@ -51,27 +53,27 @@ func Probe(ctx context.Context) (*Sandbox, Status, error) {
 // runs out of time keeps the sandbox: it runs once, at startup, so a slow
 // start must not leave the whole session unconfined. A run that then fails
 // under the profile fails closed.
-func probe(ctx context.Context, path string, timeout time.Duration) (*Sandbox, Status) {
+func probe(ctx context.Context, path string, timeout time.Duration) (*Sandbox, State) {
 	if _, err := os.Stat(path); err != nil {
-		return nil, Status{Reason: "sandbox-exec not found"}
+		return nil, State{Reason: "sandbox-exec not found"}
 	}
 	self, err := os.Executable()
 	if err != nil { // coverage:ignore the kernel always knows a running process's own executable
-		return nil, Status{Reason: "cannot find its own executable"}
+		return nil, State{Reason: "cannot find its own executable"}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, Status{Reason: "cannot find the home directory"}
+		return nil, State{Reason: "cannot find the home directory"}
 	}
 	dir, err := os.MkdirTemp("", "kstack-probe-")
 	if err != nil {
-		return nil, Status{Reason: "cannot make a directory to probe in"}
+		return nil, State{Reason: "cannot make a directory to probe in"}
 	}
 	defer os.RemoveAll(dir)
 
 	lifeline, held, err := newLifeline()
 	if err != nil {
-		return nil, Status{Reason: "cannot make the runs' lifeline"}
+		return nil, State{Reason: "cannot make the runs' lifeline"}
 	}
 	s := &Sandbox{self: self, launcher: path, lifeline: lifeline, held: held}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -89,12 +91,12 @@ func probe(ctx context.Context, path string, timeout time.Duration) (*Sandbox, S
 	}
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		return s, Status{Available: true, Reason: "Seatbelt, unconfirmed: the probe did not finish within " + timeout.String(), NetworkAvailable: true}
+		return s, State{Available: true, Reason: "Seatbelt, unconfirmed: the probe did not finish within " + timeout.String(), NetworkAvailable: true}
 	case err != nil:
 		_ = s.Close()
-		return nil, Status{Reason: probeFailure(stderr.String(), err)}
+		return nil, State{Reason: probeFailure(stderr.String(), err)}
 	}
-	return s, Status{Available: true, Reason: "Seatbelt", NetworkAvailable: true}
+	return s, State{Available: true, Reason: "Seatbelt", NetworkAvailable: true}
 }
 
 // probeFailure is why the probe's run failed: the first line of its stderr,
@@ -127,26 +129,22 @@ func (s *Sandbox) Command(ctx context.Context, r Run) (*exec.Cmd, error) {
 	type built struct {
 		text   string
 		params []string
-		err    error
 	}
-	done := make(chan built, 1)
-	build := buildProfile
-	go func() {
-		if err := r.check(); err != nil {
-			done <- built{err: err}
-			return
+	build := s.buildProfile
+	if build == nil {
+		build = s.profile
+	}
+	r = r.clone()
+	b, err := bounded(ctx, func() (built, error) {
+		rules, err := r.check()
+		if err != nil {
+			return built{}, err
 		}
-		text, params := build(s, r)
-		done <- built{text: text, params: params}
-	}()
-	var b built
-	select {
-	case b = <-done:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if b.err != nil {
-		return nil, b.err
+		text, params := build(r, rules)
+		return built{text, params}, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	name, args := s.argv(r)
 	cmd := exec.CommandContext(ctx, s.launcher, slices.Concat([]string{"-p", b.text}, b.params, []string{name}, args)...)
@@ -188,11 +186,8 @@ func (s *Sandbox) Port() (int, error) {
 // which sets r's limits and execs the shell.
 func (s *Sandbox) argv(r Run) (name string, args []string) {
 	init := slices.Insert(ForwarderArgs(r.Policy.Network.relay()), 1, s.lifelineArgs()...)
-	return s.self, slices.Concat(init, []string{s.self}, shellCommand(r.Policy.Limits), []string{r.Shell}, r.Args)
+	return s.self, slices.Concat(init, []string{s.self}, shellCommand(r.Policy.Limits, s.cpuGraceSeconds()), []string{r.Shell}, r.Args)
 }
-
-// buildProfile is profile, which a test replaces with one that hangs.
-var buildProfile = (*Sandbox).profile
 
 // profileText is the Seatbelt profile's fixed rules, with a marker line where
 // the policy's rules, the ancestors and the network go.
@@ -265,14 +260,14 @@ const relayRules = `(allow network-bind network-inbound (local tcp4 "localhost:%
 `
 
 // profile is r's Seatbelt profile and the -D arguments it reads. Every path
-// is resolved, since Seatbelt checks a file's real path, and is a parameter,
+// is canonical, since Seatbelt checks a file's real path, and is a parameter,
 // since a path can hold what the text would read as code. A Read rule carries
 // its refusal to write, so it decides a tie with a Write rule the way a
 // read-only mount does.
-func (s *Sandbox) profile(r Run) (text string, params []string) {
+func (s *Sandbox) profile(r Run, compiled []rule) (text string, params []string) {
 	var rules strings.Builder
 	var reached []string
-	for i, ru := range r.Policy.rules() {
+	for i, ru := range compiled {
 		name := "RULE_" + strconv.Itoa(i)
 		params = append(params, "-D", name+"="+ru.at)
 		switch ru.kind {
@@ -297,7 +292,7 @@ func (s *Sandbox) profile(r Run) (text string, params []string) {
 		network = internetRules
 	}
 	if relay := r.Policy.Network.relay(); relay.Socket != "" {
-		params = append(params, "-D", "SOCKET="+relay.Socket, "-D", "SOCKET_RESOLVED="+resolved(relay.Socket))
+		params = append(params, "-D", "SOCKET="+relay.Socket, "-D", "SOCKET_RESOLVED="+realpath.Resolved(relay.Socket))
 		network += fmt.Sprintf(relayRules, relay.Port)
 	}
 	var up strings.Builder
@@ -338,4 +333,4 @@ func (s *Sandbox) NetworkStatus() (bool, string) { return true, "" }
 
 // FixedMount reports whether p is on or under /dev, a device filesystem a
 // folder grant has no business opening.
-func FixedMount(p string) bool { return within(filepath.Clean(p), "/dev") }
+func FixedMount(p string) bool { return realpath.Within(filepath.Clean(p), "/dev") }

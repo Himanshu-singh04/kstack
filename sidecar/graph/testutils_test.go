@@ -7,7 +7,6 @@ package graph_test
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"sync"
 	"testing"
 
@@ -15,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kstackhq/kstack/sidecar/internal/agent/chat"
+	"github.com/kstackhq/kstack/sidecar/internal/appdb/appdbtest"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/apimeta"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/oauth"
 	"github.com/kstackhq/kstack/sidecar/internal/run/permissions"
@@ -23,7 +23,7 @@ import (
 )
 
 // fakeAuth is the Kstack Cloud connector as the resolvers use it: State and
-// Subscribe over a latest-value hub, Connect signing in as loginAs, and
+// WatchState over a latest-value hub, Connect signing in as loginAs, and
 // Disconnect signing out.
 type fakeAuth struct {
 	mu      sync.Mutex
@@ -84,7 +84,7 @@ func (f *fakeAuth) Disconnect(context.Context) error {
 	return nil
 }
 
-func (f *fakeAuth) Subscribe() (<-chan connectors.State, func()) {
+func (f *fakeAuth) WatchState() (<-chan connectors.State, func()) {
 	rx := f.hub.Receiver()
 	return rx.Chan(), rx.Close
 }
@@ -119,7 +119,23 @@ func mutation(t *testing.T, srvURL, mutation string) (map[string]any, []gqlError
 	return resp.Data, resp.Errors
 }
 
-// refusingChat answers every send, cancel, decision, stop, grants read and watch with err, for the refusals the real service gives
+// firstFrame opens a subscription and returns its first frame's data, failing the test
+// on any error: for a state watch, the whole value as it is now.
+func firstFrame(t *testing.T, srvURL, subscription string) map[string]any {
+	t.Helper()
+	resp := openSSESubscription(t, srvURL, "", subscription)
+	defer resp.Body.Close()
+	ev := nextSSE(t, sseEvents(t, resp))
+	var frame struct {
+		Data   map[string]any
+		Errors []gqlError
+	}
+	require.NoError(t, json.Unmarshal([]byte(ev.data), &frame), ev.data)
+	require.Empty(t, frame.Errors, ev.data)
+	return frame.Data
+}
+
+// refusingChat answers every send, cancel, decision, stop, rules read and watch with err, for the refusals the real service gives
 // only under conditions a resolver test cannot set up. The embedded Service is nil,
 // so any other call panics, and a test leaning on it by accident fails on its code.
 type refusingChat struct {
@@ -153,22 +169,23 @@ func (c refusingChat) StopBackgroundTask(context.Context, chat.ToolCallID) (bool
 	return false, c.err
 }
 
-func (c refusingChat) ChatGrants(context.Context, chat.ChatID) ([]permissions.Rule, error) {
+func (c refusingChat) ChatRules(context.Context, chat.ChatID) ([]permissions.Rule, error) {
 	return nil, c.err
 }
 
-func (c refusingChat) WatchList(context.Context) (*chat.Stream[chat.ChatWatchFrame], error) {
+func (c refusingChat) WatchCollection(context.Context) (*chat.Stream[chat.ChatCollectionWatchFrame], error) {
 	return nil, c.err
 }
 
-func (c refusingChat) WatchMessages(context.Context, chat.ChatID) (*chat.Stream[chat.ChatMessageWatchFrame], error) {
+func (c refusingChat) WatchMessageCollection(context.Context, chat.ChatID) (*chat.Stream[chat.ChatMessageCollectionWatchFrame], error) {
 	return nil, c.err
 }
 
-// testSettings is a settings store over a file not yet written: every default.
+// testSettings is a settings service over a fresh app.db: every default.
 func testSettings(t *testing.T) *settings.Service {
 	t.Helper()
-	s, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	s, err := settings.Open(appdbtest.Open(t))
 	require.NoError(t, err)
-	return settings.NewService(s, nil, nil, "")
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	return settings.NewService(s, nil, nil, nil, "")
 }

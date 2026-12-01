@@ -15,71 +15,40 @@
 package settings
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
 )
 
-// pathDir is one folder filterPath kept.
+// pathDir is one folder filterDir kept.
 type pathDir struct {
-	Dir    string // the entry as the shell gave it
 	Target string // the folder it resolved to
 	Shared bool   // writable by a group other than an administrators' one
+
+	info os.FileInfo // the folder the filter checked, which a duplicate is compared with
 }
 
-// zones is Zones with every path canonical once, so each folder is compared
-// with them by text.
+// zones is Zones as the checks read it, each path as the zones list it. A
+// folder is compared with them as files (realpath.UnderAny, realpath.Same), never
+// by text.
 type zones struct {
 	never, broad, read, deny, noWrite []string
 	home                              string // "" for none
+	links                             []realpath.Link
 }
 
-func resolveZones(z Zones) zones {
-	rz := zones{
-		never:   canonical(z.Never),
-		broad:   sandbox.Broad(z.Home),
-		read:    canonical(z.Open.Read),
-		deny:    canonical(z.Open.Deny),
-		noWrite: canonical(z.NoWrite),
-	}
-	if z.Home != "" {
-		rz.home = canonical([]string{z.Home})[0]
-	}
-	return rz
+func zonesOf(z Zones) zones {
+	return zones{never: z.Never, broad: sandbox.Broad(z.Home), read: z.Open.Read, deny: z.Open.Deny, noWrite: z.NoWrite, home: z.Home, links: z.Links}
 }
 
-// canonical is each of paths with its links followed and then spelled as the
-// disk spells it, so two names of one folder compare equal by text: a path
-// through a link, and on a case-insensitive filesystem a path in another case.
-func canonical(paths []string) []string {
-	return sandbox.Spelled(sandbox.Resolved(paths))
-}
-
-// open reports whether target, resolved, is under a Read path and no Deny
-// path: every run reads it already.
+// open reports whether target is under a Read path and no Deny path: every
+// run reads it already.
 func (z zones) open(target string) bool {
-	return sandbox.Under(target, z.read) && !sandbox.Under(target, z.deny)
-}
-
-// filterPath is entries less what no run should search, in the shell's
-// order, and how many each rule dropped. Every check is on the resolved path.
-func filterPath(entries []string, z zones) (kept []pathDir, dropped map[string]int) {
-	dropped = map[string]int{}
-	for _, dir := range entries {
-		d, rule := filterDir(dir, z)
-		if rule == "" && slices.ContainsFunc(kept, func(k pathDir) bool { return k.Target == d.Target }) {
-			// It finds nothing the first does not.
-			rule = "duplicate"
-		}
-		if rule != "" {
-			dropped[rule]++
-			continue
-		}
-		kept = append(kept, d)
-	}
-	return kept, dropped
+	return realpath.UnderAny(target, z.read) && !realpath.UnderAny(target, z.deny)
 }
 
 // filterDir is dir as a pathDir, or the rule that drops it: the sandbox's
@@ -93,5 +62,5 @@ func filterDir(dir string, z zones) (pathDir, string) {
 		// A project's folder holds whatever its last install fetched.
 		return pathDir{}, "project"
 	}
-	return pathDir{Dir: dir, Target: target, Shared: shared(info)}, ""
+	return pathDir{Target: target, Shared: shared(info), info: info}, ""
 }

@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 )
 
 // probeBound is how long a probe's run may take. It starts this executable
@@ -47,10 +49,10 @@ var systemBwraps = []string{"/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwra
 // through the whole chain, then the first pasta that runs one with the
 // internet, each the system's before Kstack's own. It answers ctx's error when
 // ctx ended first.
-func Probe(ctx context.Context) (*Sandbox, Status, error) {
+func Probe(ctx context.Context) (*Sandbox, State, error) {
 	self, err := os.Executable()
 	if err != nil { // coverage:ignore os.Executable reads /proc/self/exe, which always resolves on Linux
-		return nil, Status{Reason: "cannot find its own executable"}, nil
+		return nil, State{Reason: "cannot find its own executable"}, nil
 	}
 	dir := filepath.Dir(self)
 	s, v := probe(ctx, self, programPaths(dir, "bwrap", systemBwraps), probeBound)
@@ -60,23 +62,23 @@ func Probe(ctx context.Context) (*Sandbox, Status, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		_ = s.Close()
-		return nil, Status{}, err
+		return nil, State{}, err
 	}
 	return s, v, nil
 }
 
 // probe tries each of bwraps in order and answers the first that passes, or
 // every one's reason.
-func probe(ctx context.Context, self string, bwraps []string, bound time.Duration) (*Sandbox, Status) {
+func probe(ctx context.Context, self string, bwraps []string, bound time.Duration) (*Sandbox, State) {
 	if len(bwraps) == 0 {
-		return nil, Status{Reason: "bwrap not found"}
+		return nil, State{Reason: "bwrap not found"}
 	}
 	var uts unix.Utsname
 	perNamespace := unix.Uname(&uts) == nil && countsPerNamespace(unix.ByteSliceToString(uts.Release[:]))
 	s := &Sandbox{self: self, perNamespace: perNamespace}
 	var err error
 	if s.lifeline, s.held, err = newLifeline(); err != nil {
-		return nil, Status{Reason: "cannot make the runs' lifeline"}
+		return nil, State{Reason: "cannot make the runs' lifeline"}
 	}
 	var reasons []string
 	for _, bwrap := range bwraps {
@@ -88,10 +90,10 @@ func probe(ctx context.Context, self string, bwraps []string, bound time.Duratio
 		}
 		own, _ := os.ReadFile("/proc/self/uid_map")
 		s.ownUserNS = ownNamespace(uidMap, firstLine(string(own)))
-		return s, Status{Available: true, Reason: "bwrap at " + bwrap}
+		return s, State{Available: true, Reason: "bwrap at " + bwrap}
 	}
 	_ = s.Close()
-	return nil, Status{Reason: strings.Join(reasons, "; ")}
+	return nil, State{Reason: strings.Join(reasons, "; ")}
 }
 
 // try runs a shell through s, as a run with no cluster: bwrap, the forwarder,
@@ -117,7 +119,10 @@ func (s *Sandbox) try(ctx context.Context, bound time.Duration) (string, error) 
 	cmd, err := s.Command(ctx, Run{
 		Shell: shell, Args: []string{"-c", `read -r m < /proc/self/uid_map; echo "$m"`}, Dir: dir, Env: env, Policy: p,
 	})
-	if err != nil {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "", fmt.Errorf("no answer in %s", bound)
+	case err != nil:
 		return "", err
 	}
 	var stdout, stderr bytes.Buffer
@@ -180,37 +185,27 @@ func exists(path string) bool {
 // sandbox-pasta's at the lifeline's EOF among them, reaches no process of
 // the sidecar's; a caller that replaces SysProcAttr keeps Setsid or Setpgid.
 // The caller sets its output and Cancel, and starts it; exec refuses a Cancel
-// on a command made without ctx.
+// on a command made without ctx. ctx bounds the command line's build too.
 func (s *Sandbox) Command(ctx context.Context, r Run) (*exec.Cmd, error) {
-	if err := r.check(); err != nil {
-		return nil, err
-	}
-	p := r.Policy
-	for _, path := range slices.Concat(p.Files.Read, p.Files.Write, p.Files.Deny, p.Always.Read, p.Always.Write) {
-		if overFixedMount(resolved(path)) {
-			return nil, fmt.Errorf("a rule on %s would replace a mount every run has", path)
+	r = r.clone()
+	if p := r.Policy.Network; p.Internet {
+		if s.pasta == "" {
+			return nil, errors.New("this machine cannot give a sandboxed command the internet: " + s.networkReason)
+		}
+		if p.Resolver == "" {
+			return nil, errors.New("a run with the internet names no resolver")
 		}
 	}
-	if !p.Network.Internet {
-		cmd := exec.CommandContext(ctx, s.bwrap, s.args(r, "")...)
-		if err := s.handLifeline(cmd); err != nil {
-			return nil, err
-		}
-		cmd.Env = r.Env
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		return cmd, nil
-	}
-	if s.pasta == "" {
-		return nil, errors.New("this machine cannot give a sandboxed command the internet: " + s.networkReason)
-	}
-	if p.Network.Resolver == "" {
-		return nil, errors.New("a run with the internet names no resolver")
-	}
-	at, err := resolverTarget(p)
+	// A probe moves s.bwrap on to its next candidate while a build it left
+	// behind still runs, so the build reads its own copy.
+	bwrap, pasta := s.bwrap, s.pasta
+	line, err := bounded(ctx, func() (commandLine, error) {
+		return s.commandLine(r, bwrap, pasta)
+	})
 	if err != nil {
 		return nil, err
 	}
-	cmd, err := s.pastaCommand(ctx, s.pasta, r, at, true)
+	cmd, err := s.command(ctx, line, r.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -218,11 +213,55 @@ func (s *Sandbox) Command(ctx context.Context, r Run) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+// commandLine is a program and its arguments.
+type commandLine struct {
+	name string
+	args []string
+}
+
+// commandLine is what runs r: bwrap, or sandbox-pasta over pasta for a run
+// with the internet; or why r's policy cannot be enforced. It reads the disk
+// for r's check, each denial and the host's resolv.conf, so it can hang on a
+// network mount.
+func (s *Sandbox) commandLine(r Run, bwrap, pasta string) (commandLine, error) {
+	rules, err := s.checkRun(r)
+	if err != nil {
+		return commandLine{}, err
+	}
+	if !r.Policy.Network.Internet {
+		return commandLine{bwrap, s.args(r, rules, "")}, nil
+	}
+	at, err := resolverTarget(r.Policy)
+	if err != nil {
+		return commandLine{}, err
+	}
+	return commandLine{s.self, s.pastaArgs(bwrap, pasta, r, rules, at, true)}, nil
+}
+
+// checkRun is r's check, or the test's stand-in for it.
+func (s *Sandbox) checkRun(r Run) ([]rule, error) {
+	if s.check != nil {
+		return s.check(r)
+	}
+	return r.check()
+}
+
+// command is line on ctx, holding s's lifeline, with env. Its line was built
+// with lifelineArgs, so a Close since refuses it (handLifeline).
+func (s *Sandbox) command(ctx context.Context, line commandLine, env []string) (*exec.Cmd, error) {
+	cmd := exec.CommandContext(ctx, line.name, line.args...)
+	if err := s.handLifeline(cmd); err != nil {
+		return nil, err
+	}
+	cmd.Env = env
+	return cmd, nil
+}
+
 // args is bwrap's arguments for r, in order, since a later mount lies over an
 // earlier one: the namespaces; a rule on / itself, then the fixed mounts over
 // it; the policy's other rules; r's resolver at resolverAt, unless that is "";
 // then the closing remounts and the chain.
-func (s *Sandbox) args(r Run, resolverAt string) []string {
+func (s *Sandbox) args(r Run, rules []rule, resolverAt string) []string {
 	// A run with the internet is in pasta's network namespace, where bwrap
 	// starts as uid 0 holding every capability: it makes a user namespace of
 	// its own, runs the command as the user, and drops them all.
@@ -235,8 +274,10 @@ func (s *Sandbox) args(r Run, resolverAt string) []string {
 		"--die-with-parent", "--new-session", "--as-pid-1",
 	)
 	// Rules sort shallowest first, so any rule on / leads.
-	rules := r.Policy.rules()
-	var m mounter
+	m := mounter{stat: s.stat}
+	if m.stat == nil {
+		m.stat = os.Stat
+	}
 	for len(rules) > 0 && rules[0].at == "/" {
 		m.mount(rules[0])
 		rules = rules[1:]
@@ -265,7 +306,7 @@ func (s *Sandbox) args(r Run, resolverAt string) []string {
 		args = append(args, "--remount-ro", d)
 	}
 	args = append(args, "--chdir", r.Dir, "--", s.self)
-	// With the internet, sandbox-pasta watches the lifeline (pastaCommand).
+	// With the internet, sandbox-pasta watches the lifeline (pastaArgs).
 	init := ForwarderArgs(r.Policy.Network.relay())
 	if r.Policy.Network.Internet {
 		init = slices.Insert(init, 1, stderrOnStdinFlag)
@@ -274,13 +315,14 @@ func (s *Sandbox) args(r Run, resolverAt string) []string {
 	}
 	args = append(args, init...)
 	args = append(args, s.self)
-	args = append(args, shellCommand(r.Policy.Limits)...)
+	args = append(args, shellCommand(r.Policy.Limits, s.cpuGraceSeconds())...)
 	args = append(args, r.Shell)
 	return append(args, r.Args...)
 }
 
 // mounter is bwrap's arguments for a policy's rules, one mount per rule.
 type mounter struct {
+	stat    func(string) (os.FileInfo, error)
 	args    []string
 	mounted []rule   // each rule mounted, in order
 	sealed  []string // the denied folders, remounted read-only at the end
@@ -298,7 +340,7 @@ func (m *mounter) mount(ru rule) {
 	case ru.own:
 		m.args = append(m.args, bindFlag(ru.kind), ru.path, ru.path)
 	case ru.kind == ruleDeny:
-		info, err := os.Stat(ru.at)
+		info, err := m.stat(ru.at)
 		switch {
 		case err != nil:
 			return
@@ -308,7 +350,7 @@ func (m *mounter) mount(ru rule) {
 			// The tmpfs hides every link inside it, the tree's and those
 			// recreated, and a rule may reach its path through one.
 			for _, l := range m.links {
-				if within(l.path, ru.at) {
+				if realpath.Within(l.path, ru.at) {
 					m.args = append(m.args, "--symlink", l.at, l.path)
 				}
 			}
@@ -342,7 +384,7 @@ func (m *mounter) readable(at string) bool {
 // lastOver is the last rule mounted on or above p, if any.
 func (m *mounter) lastOver(p string) (rule, bool) {
 	for _, ru := range slices.Backward(m.mounted) {
-		if within(p, ru.at) {
+		if realpath.Within(p, ru.at) {
 			return ru, true
 		}
 	}
@@ -378,14 +420,14 @@ func (s *Sandbox) Port() (int, error) { return forwarderPort, nil }
 // has: its private /tmp, its /dev, or anything on or under /proc.
 func overFixedMount(p string) bool {
 	p = filepath.Clean(p)
-	return p == "/tmp" || p == "/dev" || within(p, "/proc")
+	return p == "/tmp" || p == "/dev" || realpath.Within(p, "/proc")
 }
 
 // FixedMount reports whether p is on or under a mount every run has its own
 // of: /proc, /dev or /tmp. The policy's rules are mounted after them, so a
 // rule there would bind the host's over the run's.
 func FixedMount(p string) bool {
-	return slices.ContainsFunc([]string{"/proc", "/dev", "/tmp"}, func(m string) bool { return within(filepath.Clean(p), m) })
+	return slices.ContainsFunc([]string{"/proc", "/dev", "/tmp"}, func(m string) bool { return realpath.Within(filepath.Clean(p), m) })
 }
 
 // countsPerNamespace reports whether a kernel of release counts a process

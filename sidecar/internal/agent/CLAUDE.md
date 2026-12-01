@@ -6,6 +6,8 @@ runs its turn in the background and serves the record). The loop imports `llm` a
 `chat` imports the loop. `sidecar/CLAUDE.md` is the whole sidecar; `internal/tools/CLAUDE.md`
 is each tool; `internal/llm/CLAUDE.md` is the wires.
 
+Every data access here is named for its contract: [`docs/data-access.md`](../../../docs/data-access.md).
+
 ## Catalog (`internal/agent/catalog`)
 
 The providers the app holds and, for each provider, every tool its turns are offered, by tool
@@ -112,8 +114,9 @@ are memory only, which fails closed on restart. **`Delete` refuses a non-UUID id
 directory removed). The start sweep lists the directory **before** reading the chats, since a send
 can commit before `Start`.
 
-**Nine tables** in `0001_init.sql`, the only schema authority: `clusters`, `chats`, `messages`,
-`agent_runs`, `llm_calls`, `tool_calls`, `approvals`, `background_tasks`, `chat_grants`.
+**Ten tables**, the migrations the only schema authority: `clusters`, `chats`, `messages`,
+`agent_runs`, `llm_calls`, `tool_calls`, `approvals`, `background_tasks` (`0001_init.sql`), and a
+chat's rows of `permission_rules` and `folder_grants` (`0006_settings.sql`).
 
 - `mode` and `cluster_id` are fixed at creation; each mode and cluster lists only its own chats.
 - `sandbox_disabled` and `network_enabled` are the user's switches; leaving the sandbox clears
@@ -209,17 +212,24 @@ A refused journal write sends the command a 403 and the change is not sent.
 ask](../../../docs/security/2026-09-29-cluster-writes-ask.md).
 
 **A decision claims its waiter first** (`service.Approve`, `waiter.decide`): a call's own approval,
-and an action whose `Grantable` is false, take `Once` and `Deny` alone. A `Chat` or `Always` rule is
-written **before the decision is delivered**, outside `turnsMu`; a failed write puts the waiter
-back. `Always` while settings hold unreadable rules is `settings.ErrHeld`
-(`KSTACK_VALIDATION_ERROR`). A chat's rules are `chat_grants` rows (`grants.go`), read on every
-decision, never cached; each write or revoke pings `grants/<chatID>` after its commit
-(`WatchGrants`), which `sandboxFoldersWatch` re-reads on. **`foldersFor` is the one builder of a session's folders**, re-checking
-each; `FoldersFor(ctx, "")` is the always folders alone, for a run with no chat. `GrantFolder`,
-`RevokeFolder`, `FolderGrants` and `RulesHeldReason` are the wire's. → [ADR: a prompt names the action and offers a
+and an action whose `Grantable` is false, take `Once` and `Deny` alone; a grantable one, any
+duration. A `Chat` or `Always` rule is written **before the decision is delivered**, outside
+`turnsMu`; a failed write puts the waiter back. An `Always` rule goes to `settings.AddRule`. A
+chat's rules are its `permission_rules` rows and its folder grants its `folder_grants` rows
+(`grants.go`), read on every decision (`settings.ScanRules`); `agent/chat`
+writes no row whose `chat_id` is NULL. Each write or revoke notifies `grants/<chatID>` after its
+commit (`ListenForGrantChanges`); `sandboxFoldersStateWatch` re-reads on it. **A session's policy is
+read live** (`sessionFor`): the account's mode (a failed read is read-only), then the chat's and
+the always rules (a failed read is `permissions.Unread`). The boundary limits the monitor.
+**`foldersFor` is the one builder of a session's folders**, the chat's then the always ones,
+re-checking each; a failed read is an error, which fails the run, the file tool or the send.
+`FoldersFor(ctx, "")` is the always folders alone, for a run with no chat. `GrantFolder`,
+`RevokeFolder(ctx, chatID, id)`, `FolderGrants`, `ChatRules` and `RemoveChatRule` are the
+wire's. → [ADR: a prompt names the action and offers a
 duration](../../../docs/adr/2026-10-04-a-prompt-names-the-action-and-offers-a-duration.md), [ADR: a folder
-grant is a rule](../../../docs/adr/2026-10-04-a-folder-grant-is-a-rule.md), [security record: path
-grants](../../../docs/security/2026-10-04-path-grants.md).
+grant is its own row](../../../docs/adr/2026-11-24-a-folder-grant-is-its-own-row-and-a-mode-and-a-rule-belong-to-a-cluster.md),
+[security record: path grants](../../../docs/security/2026-10-04-path-grants.md), [the settings move into
+app.db](../../../docs/security/2026-11-25-settings-in-app-db.md).
 
 **A call row records its tool's contract at its first write** (`newToolCall`, from the service's
 box, so a call the turn was not offered records one too), and no later write changes it. A shown
@@ -301,8 +311,8 @@ card carries no counts](../../../docs/adr/2026-09-14-the-cluster-card-carries-no
 cluster service resolves a
 cluster](../../../docs/adr/2026-09-27-the-cluster-service-resolves-a-cluster.md).
 
-**The wire surface** is in `schema.graphqls`. Both watches go through **`watchStream`**
-(`graph/watch_failure.go`), never `ptrStream`. **The GraphQL `Provider` declares `id`, `label` and
+**The wire surface** is in `schema.graphqls`. Both go through **`subscriptionStream`**,
+never `ptrSubscription`. **The GraphQL `Provider` declares `id`, `label` and
 `llmDialect` alone, in `gqlgen.yml`**, so a regen never reintroduces a key or endpoint field as a
 stub; `ChatMessage`'s field resolvers unwrap `finishedAt` (`sql.NullTime`), parse `toolCalls`
 (`ToolCallList()`) and synthesize `provider`. The enums bind member by member (`enum_values`);

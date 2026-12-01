@@ -101,6 +101,9 @@ const (
 	// maxTitleLen caps a title, in characters: the one a send derives is cut to
 	// it, and a rename past it is refused.
 	maxTitleLen = 80
+	// lineBreaks are Unicode's mandatory line breaks. A title is one line: a send's
+	// is cut at the first, and a rename holding one is refused.
+	lineBreaks = "\n\v\f\r\u0085\u2028\u2029"
 	// clusterCardTimeout bounds the cluster card's reads on a send: every read is a
 	// local file, so a card that takes longer is unavailable rather than a slower send.
 	clusterCardTimeout = 2 * time.Second
@@ -123,9 +126,9 @@ func messagesKey(id ChatID) string { return appdb.MessagesKey(string(id)) }
 
 func grantsKey(id ChatID) string { return appdb.GrantsKey(string(id)) }
 
-// GrantsNews pings after each write or revoke of a chat's rules commits,
+// GrantChangeNotifications pings after each write or revoke of a chat's rules commits,
 // coalesced. The key is the whole news: re-read on each. Close it when done.
-type GrantsNews = *conflate.Receiver[string, struct{}]
+type GrantChangeNotifications = *conflate.Receiver[string, struct{}]
 
 // ClusterCards renders the cluster card: what the model is told about a chat's
 // cluster, the one section of a question's context block today. The text is what
@@ -158,8 +161,8 @@ type Service interface {
 	// Cancel stops the in-flight turn, keeping the partial answer. A no-op when
 	// nothing is running.
 	Cancel(ctx context.Context, chatID ChatID) error
-	// Rename retitles a chat. The title is trimmed, and one empty or over
-	// maxTitleLen is refused.
+	// Rename retitles a chat. The title is trimmed, and one empty, over
+	// maxTitleLen or holding a line break is refused.
 	Rename(ctx context.Context, chatID ChatID, title string) (Chat, error)
 	// SetSandboxDisabled is the user's switch: the chat's commands from its next
 	// turn run outside the sandbox, or back in it. Leaving the sandbox turns
@@ -180,8 +183,8 @@ type Service interface {
 	// List is every chat, newest activity first.
 	List(ctx context.Context) ([]Chat, error)
 
-	WatchList(ctx context.Context) (*Stream[ChatWatchFrame], error)
-	WatchMessages(ctx context.Context, chatID ChatID) (*Stream[ChatMessageWatchFrame], error)
+	WatchCollection(ctx context.Context) (*Stream[ChatCollectionWatchFrame], error)
+	WatchMessageCollection(ctx context.Context, chatID ChatID) (*Stream[ChatMessageCollectionWatchFrame], error)
 
 	// Approve decides a command a turn is waiting on. true when a turn was
 	// waiting on it; a decision nothing waits on returns false and changes nothing.
@@ -192,26 +195,29 @@ type Service interface {
 
 	// FoldersFor is the folders a run of chatID reads, the chat's grants then
 	// the always ones, each checked; with no chat, the always ones alone. None
-	// on a machine where no sandbox confines a run.
-	FoldersFor(ctx context.Context, chatID ChatID) []session.Folder
+	// on a machine where no sandbox confines a run. A read that fails is an
+	// error.
+	FoldersFor(ctx context.Context, chatID ChatID) ([]session.Folder, error)
 	// FolderGrants is the always grants and, with a chat, the chat's, each with
 	// why it fails its check now. Empty on a machine with no sandbox.
-	FolderGrants(ctx context.Context, chatID ChatID) (always, chat []FolderGrant)
+	FolderGrants(ctx context.Context, chatID ChatID) (always, chat []FolderGrant, err error)
 	// GrantFolder grants path, read or with write read and write, for the chat
 	// or with no chat always, once it passes its check, a
 	// settings.FolderRefusal otherwise. A grant of a folder already
 	// granted in the same place changes that grant's mode and keeps its id.
 	GrantFolder(ctx context.Context, chatID ChatID, path string, write bool) error
-	// RevokeFolder removes the always grant with id; ErrGrantGone for an id
-	// that is not one.
-	RevokeFolder(id string) error
-	// ChatGrants is the chat's own rules; none for a chat with none.
-	ChatGrants(ctx context.Context, chatID ChatID) ([]permissions.Rule, error)
-	// RemoveChatGrant removes one of the chat's rules by id and answers the
-	// rules left: ErrChatGone or ErrGrantGone for a chat or an id gone.
-	RemoveChatGrant(ctx context.Context, chatID ChatID, id string) ([]permissions.Rule, error)
-	// WatchGrants pings on the chat's rules. Watch before the first read.
-	WatchGrants(chatID ChatID) GrantsNews
+	// RevokeFolder removes the folder grant id: the chat's, or with no chat an
+	// always one. ErrGrantGone for an id that is not one.
+	RevokeFolder(ctx context.Context, chatID ChatID, id string) error
+	// ChatRules is the chat's own rules; none for a chat with none.
+	ChatRules(ctx context.Context, chatID ChatID) ([]permissions.Rule, error)
+	// RemoveChatRule removes one of the chat's rules by id and answers the
+	// rules left: ErrChatGone or ErrGrantGone for a chat or an id
+	// gone.
+	RemoveChatRule(ctx context.Context, chatID ChatID, id string) ([]permissions.Rule, error)
+	// ListenForGrantChanges notifies of each change to the chat's rules and folder
+	// grants. Listen before the first read.
+	ListenForGrantChanges(chatID ChatID) GrantChangeNotifications
 
 	// RunMonitor takes one monitor run on the cluster: a run of target over
 	// brief in the monitor's session, settled when it returns.
@@ -227,8 +233,8 @@ type service struct {
 	clusterCards ClusterCards
 	memories     Memories
 	lists        ToolLists
-	// sandboxStatus is whether sandboxed Bash is offered, which the switch needs.
-	sandboxStatus sandbox.Status
+	// sandboxState is whether sandboxed Bash is offered, which the switch needs.
+	sandboxState sandbox.State
 	// settings holds the modes, the always rules and the folders granted always
 	// each session decides by, and the zones a folder is checked against.
 	settings *settings.Service
@@ -307,13 +313,13 @@ type service struct {
 // that pick a turn's tools from it, whether the machine offers sandboxed Bash,
 // the user's settings a session's modes, rules and folders come from, and the
 // cloud targets the build has. Nothing runs until Start.
-func New(db *appdb.DB, chatsDir, monitorDir string, llmSvc *llm.Service, clusterCards ClusterCards, memories Memories, box tools.Box, lists ToolLists, sandboxStatus sandbox.Status, settingsSvc *settings.Service, cloudTargets []permissions.Target) (Service, error) {
-	return newService(db, chatsDir, monitorDir, llmSvc, clusterCards, memories, box, lists, sandboxStatus, settingsSvc, cloudTargets)
+func New(db *appdb.DB, chatsDir, monitorDir string, llmSvc *llm.Service, clusterCards ClusterCards, memories Memories, box tools.Box, lists ToolLists, sandboxState sandbox.State, settingsSvc *settings.Service, cloudTargets []permissions.Target) (Service, error) {
+	return newService(db, chatsDir, monitorDir, llmSvc, clusterCards, memories, box, lists, sandboxState, settingsSvc, cloudTargets)
 }
 
 // newService is New returning the concrete type, for tests. A nil memories sends
 // no memory section.
-func newService(db *appdb.DB, chatsDir, monitorDir string, llmSvc *llm.Service, clusterCards ClusterCards, memories Memories, box tools.Box, lists ToolLists, sandboxStatus sandbox.Status, settingsSvc *settings.Service, cloudTargets []permissions.Target) (*service, error) {
+func newService(db *appdb.DB, chatsDir, monitorDir string, llmSvc *llm.Service, clusterCards ClusterCards, memories Memories, box tools.Box, lists ToolLists, sandboxState sandbox.State, settingsSvc *settings.Service, cloudTargets []permissions.Target) (*service, error) {
 	chatsRoot, err := rootdir.MakeRoot(chatsDir)
 	if err != nil {
 		return nil, fmt.Errorf("open the chats' directory: %w", err)
@@ -339,7 +345,7 @@ func newService(db *appdb.DB, chatsDir, monitorDir string, llmSvc *llm.Service, 
 		memories:           memories,
 		tools:              box,
 		lists:              lists,
-		sandboxStatus:      sandboxStatus,
+		sandboxState:       sandboxState,
 		settings:           settingsSvc,
 		cloudTargets:       cloudTargets,
 		turns:              map[ChatID]*turn{},
@@ -498,7 +504,7 @@ func (s *service) Send(ctx context.Context, chatID *ChatID, mode Mode, clusterID
 	}
 	// After the lookup: a replay is answered by its key whatever the machine
 	// offers now.
-	if networkThisTurn && !s.sandboxStatus.NetworkAvailable {
+	if networkThisTurn && !s.sandboxState.NetworkAvailable {
 		return ChatMessage{}, ErrBadRequest
 	}
 	// After the lookup, never before: a check ahead of it would refuse a retry of
@@ -513,12 +519,24 @@ func (s *service) Send(ctx context.Context, chatID *ChatID, mode Mode, clusterID
 	if err != nil {
 		return ChatMessage{}, err
 	}
-	// Read outside the transaction too, since checking each reads the disk.
-	var existing ChatID
-	if chatID != nil {
-		existing = *chatID
+	// Read outside the transaction too, since checking each reads the disk. A
+	// turn outside the sandbox takes none; the transaction refuses a switch
+	// that differs from the row. The cloud platform switches are read here too,
+	// so the transaction never holds the writer while it waits for a reader.
+	var (
+		folders []session.Folder
+		cloudOn []string
+	)
+	if !sandboxDisabled {
+		var existing ChatID
+		if chatID != nil {
+			existing = *chatID
+		}
+		if folders, err = s.foldersFor(ctx, existing); err != nil {
+			return ChatMessage{}, err
+		}
+		cloudOn = s.cloudTargetsOn(ctx)
 	}
-	folders := s.foldersFor(ctx, existing)
 	at := normalizeTime(s.now())
 
 	var (
@@ -587,7 +605,7 @@ func (s *service) Send(ctx context.Context, chatID *ChatID, mode Mode, clusterID
 			block = withView(block, toolUseID, view, *snap)
 		}
 		question, err := questionBlocks(ctx, st, id, s.withSandbox(block, sandboxState{
-			outside: disabled, networkEnabled: c.NetworkEnabled, networkThisTurn: networkThisTurn, folders: folders, cloudTargetsOn: s.cloudTargetsOn(),
+			outside: disabled, networkEnabled: c.NetworkEnabled, networkThisTurn: networkThisTurn, folders: folders, cloudTargetsOn: cloudOn,
 		}), content)
 		if err != nil {
 			return err
@@ -740,7 +758,10 @@ func (s *service) writeTurnRows(ctx context.Context, st stmts, t *turn, requestI
 // trimmed and capped. The cap counts characters, so a multibyte one is never cut
 // in half.
 func titleFrom(content string) string {
-	title, _, _ := strings.Cut(content, "\n")
+	title := content
+	if i := strings.IndexAny(title, lineBreaks); i >= 0 {
+		title = title[:i]
+	}
 	title = strings.TrimSpace(title)
 	if utf8.RuneCountInString(title) > maxTitleLen {
 		title = string([]rune(title)[:maxTitleLen])
@@ -760,7 +781,7 @@ func (s *service) Cancel(ctx context.Context, chatID ChatID) error {
 // Rename retitles a chat and returns the record it committed.
 func (s *service) Rename(ctx context.Context, chatID ChatID, title string) (Chat, error) {
 	title = strings.TrimSpace(title)
-	if title == "" || utf8.RuneCountInString(title) > maxTitleLen {
+	if title == "" || utf8.RuneCountInString(title) > maxTitleLen || strings.ContainsAny(title, lineBreaks) {
 		return Chat{}, ErrBadRequest
 	}
 	at := normalizeTime(s.now())
@@ -785,7 +806,7 @@ func (s *service) Rename(ctx context.Context, chatID ChatID, title string) (Chat
 
 // SetSandboxDisabled writes the chat's switch and returns the record it committed.
 func (s *service) SetSandboxDisabled(ctx context.Context, chatID ChatID, disabled bool) (Chat, error) {
-	if !s.sandboxStatus.Available {
+	if !s.sandboxState.Available {
 		return Chat{}, ErrBadRequest
 	}
 	var switched Chat
@@ -812,7 +833,7 @@ func (s *service) SetSandboxDisabled(ctx context.Context, chatID ChatID, disable
 // a chat outside the sandbox, so the switch is on only where it applies and a
 // chat back in the sandbox starts without it; turning it off is always accepted.
 func (s *service) SetNetworkEnabled(ctx context.Context, chatID ChatID, enabled bool) (Chat, error) {
-	if enabled && !s.sandboxStatus.NetworkAvailable {
+	if enabled && !s.sandboxState.NetworkAvailable {
 		return Chat{}, ErrBadRequest
 	}
 	var switched Chat
@@ -915,11 +936,11 @@ func (s *service) List(ctx context.Context) ([]Chat, error) {
 	return listChats(ctx, s.store.Stmts())
 }
 
-// WatchList streams every chat, newest activity first, then every change to the list.
-func (s *service) WatchList(ctx context.Context) (*Stream[ChatWatchFrame], error) {
-	return newStream(s, ctx, func(ctx context.Context, out chan<- ChatWatchFrame) error {
-		// Subscribe, then read: a snapshot taken first would miss a commit in between.
-		rx := s.db.Subscribe(chatsKey)
+// WatchCollection streams every chat, newest activity first, then every change to the list.
+func (s *service) WatchCollection(ctx context.Context) (*Stream[ChatCollectionWatchFrame], error) {
+	return newStream(s, ctx, func(ctx context.Context, out chan<- ChatCollectionWatchFrame) error {
+		// Listen, then read: a snapshot taken first would miss a commit in between.
+		rx := s.db.ListenForChanges(chatsKey)
 		defer rx.Close()
 
 		f := newChatFold()
@@ -947,10 +968,10 @@ func (s *service) WatchList(ctx context.Context) (*Stream[ChatWatchFrame], error
 	}), nil
 }
 
-// WatchMessages streams one chat's transcript, then every change to it.
-func (s *service) WatchMessages(ctx context.Context, chatID ChatID) (*Stream[ChatMessageWatchFrame], error) {
-	return newStream(s, ctx, func(ctx context.Context, out chan<- ChatMessageWatchFrame) error {
-		rx := s.db.Subscribe(messagesKey(chatID))
+// WatchMessageCollection streams one chat's transcript, then every change to it.
+func (s *service) WatchMessageCollection(ctx context.Context, chatID ChatID) (*Stream[ChatMessageCollectionWatchFrame], error) {
+	return newStream(s, ctx, func(ctx context.Context, out chan<- ChatMessageCollectionWatchFrame) error {
+		rx := s.db.ListenForChanges(messagesKey(chatID))
 		defer rx.Close()
 
 		f := newMessageFold()

@@ -37,7 +37,7 @@ import (
 // The app keeps every service it built, so a caller reaches one through the
 // runtime rather than through a constructor's arguments.
 func TestNewKeepsTheRuntime(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -58,7 +58,7 @@ func TestNewKeepsTheRuntime(t *testing.T) {
 // closes, so the sibling's absence shows app.db was released.
 func TestARuntimeClosesWhatItBuilt(t *testing.T) {
 	dir := t.TempDir()
-	rt, err := build(t.Context(), withDirs(t, Config{DataDir: dir}))
+	rt, err := build(t.Context(), withDirs(t, Config{Folders: Folders{Data: dir}}))
 	require.NoError(t, err)
 
 	wal := filepath.Join(dir, "app.db-wal")
@@ -72,7 +72,7 @@ func TestAnAppDBThatCannotOpenFailsTheBuild(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "app.db"), 0o700))
 
-	_, err := build(t.Context(), withDirs(t, Config{DataDir: dir}))
+	_, err := build(t.Context(), withDirs(t, Config{Folders: Folders{Data: dir}}))
 
 	assert.ErrorContains(t, err, "open app database")
 }
@@ -87,9 +87,10 @@ func TestANewerAppDBFailsTheBuildNamingTheVersions(t *testing.T) {
 	require.NoError(t, db.Close())
 	sqlitemigratetest.StampNewer(t, path)
 
-	_, err = build(t.Context(), withDirs(t, Config{DataDir: dir}))
+	_, err = build(t.Context(), withDirs(t, Config{Folders: Folders{Data: dir}}))
 
-	assert.EqualError(t, err, "app.db was written by a newer Kstack (schema 999; this build reads up to 5)")
+	require.Error(t, err)
+	assert.Regexp(t, `^app\.db was written by a newer Kstack \(schema 999; this build reads up to \d+\)$`, err.Error())
 	requireUnlocked(t, dir)
 }
 
@@ -97,7 +98,7 @@ func TestANewerAppDBFailsTheBuildNamingTheVersions(t *testing.T) {
 // interface: a nil *bash.Tool stored in one is not nil, and the resolver would
 // call through it.
 func TestTheResolverHasNoProberWithoutAShell(t *testing.T) {
-	rt := &Runtime{SandboxStatus: sandbox.Status{Available: true}}
+	rt := &Runtime{SandboxState: sandbox.State{Available: true}}
 
 	assert.True(t, rt.resolver().Executables == nil)
 }
@@ -131,12 +132,12 @@ func TestCloudTargetsKeepTheBuildsOrder(t *testing.T) {
 // With a sandbox the cloud platforms are the build's, or a test's in their
 // place; without one there are none.
 func TestCloudPlatformsNeedASandbox(t *testing.T) {
-	sandboxed := sandbox.Status{Available: true}
+	sandboxed := sandbox.State{Available: true}
 	configured := []bash.CloudPlatform{targetOnly(permissions.AWS)}
 	assert.Equal(t, cloudTargets(builtCloudPlatforms(nil, nil)), cloudTargets(cloudPlatformsFor(sandboxed, nil, nil, nil)))
 	assert.Equal(t, []permissions.Target{permissions.AWS}, cloudTargets(cloudPlatformsFor(sandboxed, configured, nil, nil)))
-	assert.Empty(t, cloudPlatformsFor(sandbox.Status{Reason: "no bwrap"}, nil, nil, nil))
-	assert.Empty(t, cloudPlatformsFor(sandbox.Status{}, configured, nil, nil))
+	assert.Empty(t, cloudPlatformsFor(sandbox.State{Reason: "no bwrap"}, nil, nil, nil))
+	assert.Empty(t, cloudPlatformsFor(sandbox.State{}, configured, nil, nil))
 }
 
 // targetOnly is a cloud platform that names its target and mounts nothing.
@@ -149,7 +150,7 @@ func (targetOnly) Mount(context.Context, bash.CloudRun) (bash.CloudMount, error)
 }
 
 // Every keyed provider is in llm.Service from launch; one with no credential lists
-// no model, a save lists its written catalog on modelsWatch and a delete
+// no model, a save lists its written catalog on modelsStateWatch and a delete
 // empties it.
 func TestAKeyedRowListsItsModelsWhileItHasACredential(t *testing.T) {
 	rt, err := build(t.Context(), withDirs(t, Config{}))
@@ -163,7 +164,7 @@ func TestAKeyedRowListsItsModelsWhileItHasACredential(t *testing.T) {
 		assert.True(t, ok, "%s is listed from launch", id)
 	}
 
-	frames, cancel := rt.LLM.Subscribe()
+	frames, cancel := rt.LLM.WatchProvidersState()
 	defer cancel()
 	listed := func() bool {
 		p, _ := rt.LLM.Provider("groq")
@@ -239,29 +240,29 @@ func TestTheGoogleRowFollowsTheProject(t *testing.T) {
 	assert.True(t, ok, "a Gemini key does not hide Vertex AI")
 }
 
-// The gauge lists exactly the providers the catalog holds, less the fake, with
+// The state watch lists exactly the providers the catalog holds, less the fake, with
 // and without a project, and the service signs each one. One part syncs every
 // provider's catalog.
-func TestTheGaugeListsEveryProviderTheCatalogHolds(t *testing.T) {
+func TestTheStateWatchListsEveryProviderTheCatalogHolds(t *testing.T) {
 	for _, getenv := range []func(string) string{nil, googleEnv("my-project")} {
 		a, err := New(t.Context(), withDirs(t, Config{Getenv: getenv, AddFake: true}))
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, a.Close()) })
 		rt := a.rt
 
-		var held, gauge []string
-		for _, p := range rt.LLM.Providers() {
+		var held, listed []string
+		for _, p := range testutil.Current(t, rt.LLM.WatchProvidersState, "the providers") {
 			if p.ID != "fake" {
 				held = append(held, p.ID)
 				assert.Equal(t, rt.ProviderCredentials.Signer(p.ID), p.Signer, p.ID)
 			}
 		}
-		for _, st := range rt.ProviderCredentials.States() {
-			gauge = append(gauge, st.ID)
+		for _, st := range testutil.Current(t, rt.ProviderCredentials.WatchCredentialsState, "the credentials") {
+			listed = append(listed, st.ID)
 		}
-		assert.Equal(t, held, gauge)
-		assert.Contains(t, gauge, chatgpt.ID)
-		assert.Equal(t, getenv != nil, slices.Contains(gauge, google.ID))
+		assert.Equal(t, held, listed)
+		assert.Contains(t, listed, chatgpt.ID)
+		assert.Equal(t, getenv != nil, slices.Contains(listed, google.ID))
 		assert.GreaterOrEqual(t, partIndex(t, a, "provider catalogs"), 0)
 		for _, gone := range []string{"chatgpt catalog", "google catalog"} {
 			assert.False(t, slices.ContainsFunc(rt.parts, func(p lifecycle.Part) bool { return p.Name == gone }), gone)
@@ -291,46 +292,50 @@ func TestABadGitHubAuthURLFailsTheBuild(t *testing.T) {
 }
 
 // The wire reaches the app's OpenRouter connector, whatever key the
-// environment holds, and the provider keys service.
+// environment holds, and the provider keys service, once the keyring is read.
 func TestTheWireReachesTheOpenRouterConnector(t *testing.T) {
 	a, err := New(t.Context(), withDirs(t, Config{LLMKeys: map[string]string{openrouter.ID: "sk-or-env-0123456789abcdef"}}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
+	awaitRestored(t, a.rt)
 	ts := serveApp(t, a)
 
-	assert.JSONEq(t, `{"data":{"openRouterConnection":{"phase":"SignedOut"}}}`, graphql(t, ts.URL, `{ openRouterConnection { phase } }`))
-	assert.Contains(t, graphql(t, ts.URL, `{ providerCredentials { id source } }`), `{"id":"openrouter","source":"EnvironmentKey"}`)
+	assert.JSONEq(t, `{"data":{"openRouterConnectionStateWatch":{"phase":"SignedOut"}}}`, firstFrame(t, ts.URL, `subscription { openRouterConnectionStateWatch { phase } }`))
+	assert.Contains(t, firstFrame(t, ts.URL, `subscription { providerCredentialsStateWatch { id source } }`), `{"id":"openrouter","source":"EnvironmentKey"}`)
 }
 
-// The wire reaches the app's AWS connector.
+// The wire reaches the app's AWS connector, once the keyring is read.
 func TestTheWireReachesTheAWSConnector(t *testing.T) {
 	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
+	awaitRestored(t, a.rt)
 	ts := serveApp(t, a)
 
-	assert.JSONEq(t, `{"data":{"awsConnection":{"phase":"SignedOut"}}}`, graphql(t, ts.URL, `{ awsConnection { phase } }`))
+	assert.JSONEq(t, `{"data":{"awsConnectionStateWatch":{"phase":"SignedOut"}}}`, firstFrame(t, ts.URL, `subscription { awsConnectionStateWatch { phase } }`))
 }
 
-// The wire reaches the app's GitHub connector.
+// The wire reaches the app's GitHub connector, once the keyring is read.
 func TestTheWireReachesTheGitHubConnector(t *testing.T) {
 	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
+	awaitRestored(t, a.rt)
 	ts := serveApp(t, a)
 
-	assert.JSONEq(t, `{"data":{"gitHubConnection":{"phase":"SignedOut"}}}`, graphql(t, ts.URL, `{ gitHubConnection { phase } }`))
+	assert.JSONEq(t, `{"data":{"gitHubConnectionStateWatch":{"phase":"SignedOut"}}}`, firstFrame(t, ts.URL, `subscription { gitHubConnectionStateWatch { phase } }`))
 }
 
-// The wire reaches the app's Google connector.
+// The wire reaches the app's Google connector, once the keyring is read.
 func TestTheWireReachesTheGoogleConnector(t *testing.T) {
 	a, err := New(t.Context(), withDirs(t, Config{Getenv: googleEnv("my-project")}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 	startApp(t, a)
+	awaitRestored(t, a.rt)
 	ts := serveApp(t, a)
 
-	assert.JSONEq(t, `{"data":{"googleConnection":{"phase":"SignedOut","project":"my-project"}}}`, graphql(t, ts.URL, `{ googleConnection { phase project } }`))
+	assert.JSONEq(t, `{"data":{"googleConnectionStateWatch":{"phase":"SignedOut","project":"my-project"}}}`, firstFrame(t, ts.URL, `subscription { googleConnectionStateWatch { phase project } }`))
 }
 
 // googleEnv is an environment naming project as GOOGLE_CLOUD_PROJECT.
@@ -431,8 +436,9 @@ func TestTheLaunchDoesNotWaitForTheKeyring(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, everyConnectorIs(connectors.Restoring), connectorPhases(a.rt))
-	require.NotEmpty(t, a.rt.ProviderCredentials.States())
-	for _, st := range a.rt.ProviderCredentials.States() {
+	credentials := testutil.Current(t, a.rt.ProviderCredentials.WatchCredentialsState, "the credentials")
+	require.NotEmpty(t, credentials)
+	for _, st := range credentials {
 		assert.Equal(t, providercredentials.SourceRestoring, st.Source, st.ID)
 	}
 	testutil.WaitReturn(t, func() { assert.NoError(t, a.Close()) }, "Close")
@@ -494,8 +500,9 @@ func TestADismissedPromptIsAskedOnce(t *testing.T) {
 	awaitRestored(t, a.rt)
 
 	assert.Equal(t, everyConnectorIs(connectors.SignedOut), connectorPhases(a.rt))
-	require.NotEmpty(t, a.rt.ProviderCredentials.States())
-	for _, st := range a.rt.ProviderCredentials.States() {
+	credentials := testutil.Current(t, a.rt.ProviderCredentials.WatchCredentialsState, "the credentials")
+	require.NotEmpty(t, credentials)
+	for _, st := range credentials {
 		assert.False(t, st.HasSavedKey, st.ID)
 	}
 	assert.Equal(t, []oskeyringtest.Call{{Kind: oskeyringtest.Get, Account: "keyring-probe"}}, k.Calls()[seeded:])

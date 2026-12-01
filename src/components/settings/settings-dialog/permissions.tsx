@@ -12,26 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The Settings dialog's Permissions pane: the approval modes and the rules a
-// sandboxed command's cluster writes are decided by. Drawn only on a machine
-// with a sandbox, since without one every command asks and nothing here
-// applies. Every context, pattern and rule line is user or cluster text, drawn
-// through VisibleText.
+// The Settings dialog's Permissions pane: the modes and the rules a sandboxed
+// command's requests are decided by, a section per target. Drawn only on a
+// machine with a sandbox, since without one every command asks and nothing
+// here applies. A cluster's mode is joined onto the clusters watch by its id;
+// a cloud platform's section shows only while the machine offers it. Every
+// cluster name, account, context and rule line is user, cluster or cloud
+// text, drawn through VisibleText.
 import { Button } from '@kubetail/ui/elements/button';
 import { Tabs, TabsList, TabsTrigger } from '@kubetail/ui/elements/tabs';
 import { useId, useState } from 'react';
+import type { SubmitEvent } from 'react';
 
-import { Dialog } from '@/components/primitives/dialog';
+import { Input } from '@/components/primitives/text-entry';
 import { VisibleText } from '@/components/primitives/visible-text';
-import type { PermissionMode, PermissionModeSource } from '@/gql/graphql';
+import type { PermissionMode, PermissionModeSource, PermissionTarget } from '@/gql/graphql';
+import { CLOUD_PLATFORM_NAMES } from '@/lib/chats';
+import { displayName, useClusters } from '@/lib/clusters';
+import type { Cluster } from '@/lib/clusters';
 import { usePermissionSettings } from '@/lib/permission-settings';
-import type { PermissionSettings as Permissions, Refusal } from '@/lib/permission-settings';
+import type { AccountMode, PermissionSettings as Permissions, TargetModes } from '@/lib/permission-settings';
 import { useSandbox } from '@/lib/sandbox';
+import { useSandboxCloudAccess } from '@/lib/sandbox-cloud-access';
 
-import { Select } from './field';
+import { Field, Select } from './field';
 import { Group } from './group';
 import { ChatGrants, RanWithoutAsking } from './permission-activity';
 import { PermissionModeInfo } from './permission-mode-info';
+import type { AccountOption } from './permission-rule-form';
 import { PermissionRules } from './permission-rules';
 
 // Each mode with what it asks, in the picker's order.
@@ -49,24 +57,14 @@ const MODES: { value: PermissionMode; label: string; line: string }[] = [
   },
 ];
 
-// Where a mode comes from; an entry's is drawn as its pattern, or as the
-// context's own.
-const SOURCES: Record<Exclude<PermissionModeSource, 'Entry'>, string> = {
+// Where a cluster's mode comes from.
+const SOURCES: Record<PermissionModeSource, string> = {
+  Entry: 'Set for this cluster',
   Default: 'Default mode',
-  Refused: 'read-only until the file is fixed',
 };
 
-// What Kstack does while a field it cannot read is held.
-const HELD: Record<'modes' | 'rules', { title: string; meanwhile: string }> = {
-  modes: {
-    title: 'Modes Kstack cannot read',
-    meanwhile: 'Every context is read-only until the file is fixed.',
-  },
-  rules: {
-    title: 'Rules Kstack cannot read',
-    meanwhile: 'Every cluster write is refused, and Secret data stays redacted, until the file is fixed.',
-  },
-};
+// Each mode by name alone, for a cloud platform's pickers.
+const MODE_NAMES = MODES.map(({ value, label }) => ({ value, label }));
 
 export function PermissionSettings() {
   const { available } = useSandbox();
@@ -84,9 +82,40 @@ export function PermissionSettings() {
 
 function PermissionPane() {
   const permissions = usePermissionSettings();
-  const { settings, refused, error, held } = permissions;
-  if (!settings) return null;
-  const contexts = settings.contexts.map((c) => c.context);
+  const { clusters } = useClusters();
+  const { platforms } = useSandboxCloudAccess();
+  const { settings, error, readError, retry } = permissions;
+  if (!settings) {
+    if (!readError) return null;
+    return (
+      <div role="alert" className="flex items-center gap-3 text-sm text-destructive">
+        <span>
+          Kstack could not read the permissions: <VisibleText text={readError} />
+        </span>
+        <Button type="button" variant="outline" size="sm" onClick={retry}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  const kube = settings.targets.find((t) => t.target === 'Kubernetes');
+  // Every cloud platform the build offers has a section, switched on or not, so
+  // its modes and rules can be set before a run reaches it.
+  const clouds = settings.targets.filter((t) => t.target !== 'Kubernetes');
+  // A mode waits for the clusters watch to deliver its cluster; the default
+  // mode and the rules do not.
+  const byID = new Map(clusters?.map((c) => [c.id, c]));
+  const rows = (kube?.accounts ?? []).flatMap((mode) => {
+    const cluster = mode.clusterID ? byID.get(mode.clusterID) : undefined;
+    return cluster ? [{ cluster, mode }] : [];
+  });
+  // Two clusters can name one context, from two kubeconfig files.
+  const contexts = [...new Set(rows.flatMap(({ cluster }) => cluster.spec.source.kubeconfig?.context ?? []))];
+  const accounts: Partial<Record<PermissionTarget, AccountOption[]>> = {
+    Kubernetes: rows.map(({ cluster, mode }) => ({ value: mode.account, label: clusterLabel(cluster) })),
+  };
+  for (const t of clouds) accounts[t.target] = t.accounts.map((a) => ({ value: a.account, label: a.name }));
+  const targets = [...(kube ? ['Kubernetes' as const] : []), ...clouds.map((t) => t.target)];
 
   return (
     <>
@@ -102,28 +131,32 @@ function PermissionPane() {
         )}
       </div>
 
-      <DefaultModePicker permissions={permissions} />
+      {kube && <DefaultModePicker modes={kube} settings={settings} onSet={permissions.setDefaultMode} />}
 
-      {held('modes') && (
-        <HeldField field="modes" refused={refused} onDiscard={() => permissions.discardRefused('modes')} />
-      )}
-      <ContextModes
-        contexts={settings.contexts}
-        disabled={held('modes')}
-        onSet={permissions.setMode}
-        onClear={permissions.clearMode}
+      <ClusterModes
+        rows={rows}
+        onSet={(id, mode) => permissions.setMode('Kubernetes', id, mode)}
+        onClear={(id) => permissions.clearMode('Kubernetes', id)}
       />
+
+      {clouds.map((modes) => (
+        <CloudModes
+          key={modes.target}
+          modes={modes}
+          permissions={permissions}
+          off={platforms !== undefined && !platforms.includes(modes.target)}
+        />
+      ))}
 
       <ShowingFilter contexts={contexts} />
 
-      {held('rules') && (
-        <HeldField field="rules" refused={refused} onDiscard={() => permissions.discardRefused('rules')} />
-      )}
       <PermissionRules
         rules={settings.rules}
+        targets={targets}
+        accounts={accounts}
         contexts={contexts}
-        disabled={held('rules')}
         onAdd={permissions.addRule}
+        onUpdate={permissions.updateRule}
         onRemove={permissions.removeRule}
       />
 
@@ -133,23 +166,22 @@ function PermissionPane() {
   );
 }
 
-// The default mode: a refused one the file holds, then the current mode and
-// its picker.
-function DefaultModePicker({ permissions }: { permissions: Permissions }) {
-  const { settings, refused, held, setDefaultMode } = permissions;
-  if (!settings) return null;
-  const defaultHeld = held('defaultMode');
-  const defaultRefusal = defaultHeld ? refused.find((r) => r.field === 'defaultMode') : undefined;
-  // While held no mode is current, so picking read-only still sends it.
-  const current = defaultHeld ? undefined : MODES.find((m) => m.value === settings.defaultMode);
+// The clusters' default mode and its picker.
+function DefaultModePicker({
+  modes,
+  settings,
+  onSet,
+}: {
+  modes: TargetModes;
+  settings: NonNullable<Permissions['settings']>;
+  onSet: Permissions['setDefaultMode'];
+}) {
+  const current = MODES.find((m) => m.value === modes.defaultMode);
   return (
-    <Group title="Default mode" info={<PermissionModeInfo destructive={settings.destructive} />}>
-      {defaultRefusal && (
-        <p className="text-sm text-destructive">
-          The file&apos;s default mode, <VisibleText text={defaultRefusal.value} />, {defaultRefusal.reason}: Kstack
-          reads it as read-only until you pick one.
-        </p>
-      )}
+    <Group
+      title="Default mode"
+      info={<PermissionModeInfo alwaysAsks={settings.alwaysAsks} accessControl={settings.accessControl} />}
+    >
       <div className="flex items-center gap-3 rounded-lg border px-4 py-3 text-sm">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           {current && (
@@ -159,7 +191,7 @@ function DefaultModePicker({ permissions }: { permissions: Permissions }) {
             </>
           )}
         </div>
-        <Tabs value={current?.value ?? ''} onValueChange={(mode) => setDefaultMode(mode as PermissionMode)}>
+        <Tabs value={modes.defaultMode} onValueChange={(mode) => onSet('Kubernetes', mode as PermissionMode)}>
           <TabsList aria-label="Default mode">
             {MODES.map(({ value, label }) => (
               <TabsTrigger key={value} value={value}>
@@ -173,64 +205,145 @@ function DefaultModePicker({ permissions }: { permissions: Permissions }) {
   );
 }
 
-type ContextMode = {
-  context: string;
-  mode: PermissionMode;
-  source: PermissionModeSource;
-  pattern: string;
-  own: boolean;
-};
-
-function sourceOf(c: ContextMode) {
-  if (c.source !== 'Entry') return SOURCES[c.source];
-  if (c.own) return 'Set for this context';
+// A cloud platform's section: its default mode, then each account with a
+// mode of its own, and a form that gives one more account its own.
+function CloudModes({ modes, permissions, off }: { modes: TargetModes; permissions: Permissions; off: boolean }) {
+  const name = CLOUD_PLATFORM_NAMES[modes.target];
+  const [account, setAccount] = useState('');
+  const [mode, setMode] = useState<PermissionMode>('Ask');
+  const add = async (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (await permissions.setMode(modes.target, account.trim(), mode)) setAccount('');
+  };
   return (
-    <>
-      From pattern <VisibleText text={c.pattern} />
-    </>
-  );
-}
-
-// One row per known context: its mode, where the mode comes from, and a picker
-// that sets the context's own. Clear removes the context's own entry, never a
-// pattern it matches.
-function ContextModes({
-  contexts,
-  disabled,
-  onSet,
-  onClear,
-}: {
-  contexts: ContextMode[];
-  disabled: boolean;
-  onSet: (context: string, mode: PermissionMode) => void;
-  onClear: (context: string) => void;
-}) {
-  return (
-    <Group title="Contexts" lede="A context follows the default mode unless a pattern or its own entry sets one.">
+    <Group
+      title={name}
+      lede={
+        off
+          ? `Off: sandboxed commands do not reach ${name}. Each account follows the default mode unless you set one for it.`
+          : `Each ${name} account follows the default mode unless you set one for it.`
+      }
+    >
       <ul className="divide-y rounded-lg border text-sm">
-        {contexts.map((c) => (
-          <li key={c.context} aria-label={c.context} className="flex items-center gap-3 px-4 py-3">
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5 break-all">
-              <span className="font-mono">
-                <VisibleText text={c.context} />
-              </span>
-              <span className="text-xs text-muted-foreground">{sourceOf(c)}</span>
-            </div>
-            {c.own && (
-              <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => onClear(c.context)}>
-                Clear
-              </Button>
-            )}
+        <li className="flex items-center gap-3 px-4 py-3">
+          <span className="flex-1">Default mode</span>
+          <Select
+            className="w-36"
+            aria-label={`Default mode of ${name}`}
+            options={MODE_NAMES}
+            value={modes.defaultMode}
+            onChange={(value) => permissions.setDefaultMode(modes.target, value)}
+          />
+        </li>
+        {modes.accounts.map((a: AccountMode) => (
+          <li key={a.account} aria-label={a.name} className="flex items-center gap-3 px-4 py-3">
+            <span className="min-w-0 flex-1 font-mono break-all">
+              <VisibleText text={a.name} />
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => permissions.clearMode(modes.target, a.account)}
+            >
+              Clear
+            </Button>
             <Select
               className="w-36"
-              aria-label={`Mode of ${c.context}`}
-              options={MODES}
-              value={c.mode}
-              disabled={disabled}
-              onChange={(mode) => onSet(c.context, mode)}
+              aria-label={`Mode of ${a.name}`}
+              options={MODE_NAMES}
+              value={a.mode}
+              onChange={(value) => permissions.setMode(modes.target, a.account, value)}
             />
           </li>
         ))}
+        <li>
+          <form
+            aria-label={`Add an account to ${name}`}
+            className="grid grid-cols-[1fr_auto_auto] items-end gap-3 px-4 py-3"
+            onSubmit={add}
+          >
+            <Field label="Account">
+              {(id) => <Input id={id} value={account} onChange={(e) => setAccount(e.target.value)} />}
+            </Field>
+            <Field label="Mode">
+              {(id) => <Select id={id} className="w-36" options={MODE_NAMES} value={mode} onChange={setMode} />}
+            </Field>
+            <Button type="submit" size="sm" disabled={account.trim() === ''}>
+              Add account
+            </Button>
+          </form>
+        </li>
+      </ul>
+    </Group>
+  );
+}
+
+// distinctContext is a cluster's kube-context where it differs from its name,
+// else ''.
+function distinctContext(cluster: Cluster): string {
+  const context = cluster.spec.source.kubeconfig?.context ?? '';
+  return context === displayName(cluster) ? '' : context;
+}
+
+// clusterLabel is a cluster's name, and its context where that differs, since
+// two clusters can share a name.
+function clusterLabel(cluster: Cluster): string {
+  const context = distinctContext(cluster);
+  return context ? `${displayName(cluster)} (${context})` : displayName(cluster);
+}
+
+// One row per cluster with a kube-context: its name, its mode and where the
+// mode comes from, and a picker that sets the cluster's own. Clear returns it
+// to the default.
+function ClusterModes({
+  rows,
+  onSet,
+  onClear,
+}: {
+  rows: { cluster: Cluster; mode: AccountMode }[];
+  onSet: (clusterID: string, mode: PermissionMode) => void;
+  onClear: (clusterID: string) => void;
+}) {
+  return (
+    <Group title="Clusters" lede="A cluster follows the default mode unless you set one for it.">
+      <ul className="divide-y rounded-lg border text-sm">
+        {rows.map(({ cluster, mode }) => {
+          const context = distinctContext(cluster);
+          const label = clusterLabel(cluster);
+          return (
+            <li key={cluster.id} aria-label={label} className="flex items-center gap-3 px-4 py-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5 break-all">
+                <span className="font-mono">
+                  <VisibleText text={displayName(cluster)} />
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {context && (
+                    <>
+                      <span className="font-mono">
+                        <VisibleText text={context} />
+                      </span>
+                      {' · '}
+                    </>
+                  )}
+                  {SOURCES[mode.source]}
+                </span>
+              </div>
+              {mode.source === 'Entry' && (
+                <Button type="button" variant="ghost" size="sm" onClick={() => onClear(cluster.id)}>
+                  Clear
+                </Button>
+              )}
+              <Select
+                className="w-36"
+                aria-label={`Mode of ${label}`}
+                options={MODES}
+                value={mode.mode}
+                onChange={(value) => onSet(cluster.id, value)}
+              />
+            </li>
+          );
+        })}
       </ul>
     </Group>
   );
@@ -252,70 +365,5 @@ function ShowingFilter({ contexts }: { contexts: string[] }) {
         disabled
       />
     </div>
-  );
-}
-
-// A field of the file Kstack could not read: each refused value with its
-// reason, what Kstack does meanwhile, and the discard, confirmed first.
-function HeldField({
-  field,
-  refused,
-  onDiscard,
-}: {
-  field: 'modes' | 'rules';
-  refused: Refusal[];
-  onDiscard: () => void;
-}) {
-  const [confirming, setConfirming] = useState(false);
-  const { title, meanwhile } = HELD[field];
-  const values = refused.filter((r) => r.field === field);
-  return (
-    <section aria-label={title} className="flex flex-col gap-1 rounded-md border border-destructive/50 p-2 text-sm">
-      <h4 className="font-medium">{title}</h4>
-      <ul>
-        {values.map((r) => (
-          <li key={r.value}>
-            <span className="font-mono break-all">
-              <VisibleText text={r.value} />
-            </span>{' '}
-            {r.reason}
-          </li>
-        ))}
-      </ul>
-      <p className="text-muted-foreground">{meanwhile}</p>
-      <div>
-        <Button type="button" variant="outline" size="sm" onClick={() => setConfirming(true)}>
-          Discard what Kstack cannot read
-        </Button>
-      </div>
-      <Dialog
-        open={confirming}
-        onOpenChange={(open) => !open && setConfirming(false)}
-        title="Discard what Kstack cannot read?"
-        description="Kstack rewrites the file without these values, and keeps the rest."
-      >
-        <ul className="mb-2 font-mono text-sm break-all">
-          {values.map((r) => (
-            <li key={r.value}>
-              <VisibleText text={r.value} />
-            </li>
-          ))}
-        </ul>
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" onClick={() => setConfirming(false)}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            onClick={() => {
-              setConfirming(false);
-              onDiscard();
-            }}
-          >
-            Discard
-          </Button>
-        </div>
-      </Dialog>
-    </section>
   );
 }

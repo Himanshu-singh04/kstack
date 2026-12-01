@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"slices"
 	"time"
@@ -172,6 +173,22 @@ type Refusal struct {
 }
 
 func (e *Refusal) Error() string { return "refused: " + e.Result }
+
+// FoldersUnread is a file tool's refusal when the session's folder grants
+// could not be read: the call fails rather than read as no grant. The reason
+// is logged, never shown.
+func FoldersUnread(tool string, err error) *Refusal {
+	slog.Warn("folder grants not read", "tool", tool, "err", err)
+	return &Refusal{Result: "Kstack could not read the folders granted. Try again."}
+}
+
+// PathUnread is a sandboxed run's refusal when the PATH setting could not be
+// read: the run does not start rather than search a default. The reason is
+// logged, never shown.
+func PathUnread(tool string, err error) *Refusal {
+	slog.Warn("PATH setting not read", "tool", tool, "err", err)
+	return &Refusal{Result: "Kstack could not read your PATH setting. Try again."}
+}
 
 // ActionKind is what a call of a tool does, from a closed set. A turn is offered
 // at most one tool of each kind, and a tool's Action is always of its kind.
@@ -670,12 +687,8 @@ type ActionRequest struct {
 	DiffError string `json:"diffError"`
 }
 
-// Answer is the user's decision on an action: approved or not, and for how
-// long.
-type Answer struct {
-	Approved bool
-	Duration permissions.Duration
-}
+// Answer is the user's decision on an action.
+type Answer = permissions.Answer
 
 // ActionAsker puts an action to the user, as a request of the call that is
 // running, and records one the proxy decided with nobody asked against that

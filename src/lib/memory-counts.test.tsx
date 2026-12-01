@@ -18,12 +18,12 @@ import { expect, it, vi } from 'vitest';
 import { EVERY } from '@/lib/cluster-scope';
 
 const { state } = vi.hoisted(() => ({ state: { data: null as { clusterID: string | null; count: number }[] | null } }));
-vi.mock('@/lib/graphql/use-watch-subscription', () => ({
-  useWatchSubscription: (_args: unknown, reduce: (prev: unknown, frames: unknown[]) => unknown) => ({
-    data: state.data === null ? undefined : reduce(undefined, [{ memoryCountsWatch: state.data }]),
-  }),
+vi.mock('@/lib/graphql/use-folded-subscription', () => ({
   perFrame: (step: (prev: unknown, frame: unknown) => unknown) => (prev: unknown, frames: unknown[]) =>
     frames.reduce(step, prev),
+  useFoldedSubscription: (_args: unknown, reduce: (prev: unknown, frames: unknown[]) => unknown) => ({
+    data: state.data === null ? undefined : reduce(undefined, [{ memoryCountsStateWatch: state.data }]),
+  }),
 }));
 
 const { useMemoryCounts } = await import('./memory-counts');

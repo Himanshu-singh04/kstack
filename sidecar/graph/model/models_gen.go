@@ -40,16 +40,6 @@ type ClusterPermissions struct {
 	Incomplete bool `json:"incomplete"`
 }
 
-type LogRecordsPage struct {
-	Request *LogsFetchRequest `json:"request"`
-	// The first page's clock, which an open `until`'s `after` is measured from on every page.
-	ResolvedAt time.Time         `json:"resolvedAt"`
-	Page       *LogRecordsPlace  `json:"page"`
-	Records    []*logline.Record `json:"records"`
-	// Never null: empty with nothing to say.
-	Notices []*tools.LogsNotice `json:"notices"`
-}
-
 // The page's place in the window, each a page cursor to pass back as `cursor`, null where there is
 // none. A page cursor is an opaque string that holds everything the next page needs, and it never
 // expires. `prev` goes on toward older lines and `next` toward newer; `follow` polls a live window's
@@ -102,22 +92,38 @@ type LogsFetchRequest struct {
 	MaxPageBytes    int            `json:"maxPageBytes"`
 }
 
-// One frame of a follow: a line, a notice, or the last frame, saying why the follow ended.
-// Following again after `Ended` would end the same way. Detect each frame by `type`, never by
+type LogsFetchResult struct {
+	Request *LogsFetchRequest `json:"request"`
+	// The first page's clock, which an open `until`'s `after` is measured from on every page.
+	ResolvedAt time.Time         `json:"resolvedAt"`
+	Page       *LogRecordsPlace  `json:"page"`
+	Records    []*logline.Record `json:"records"`
+	// Never null: empty with nothing to say.
+	Notices []*tools.LogsNotice `json:"notices"`
+}
+
+// How far the window extends past one end of the range, to show the lines around it: a number of lines, or a span as an ISO 8601 duration such as `PT5M`, at most seven days. Give one.
+type LogsPaddingInput struct {
+	Lines *int    `json:"lines,omitempty"`
+	Span  *string `json:"span,omitempty"`
+}
+
+// One frame of a tail: a line, a notice, or the last frame, saying why the tail ended.
+// Tailing again after `Ended` would end the same way. Detect each frame by `type`, never by
 // which field is missing.
-type LogsFollowFrame struct {
-	Type LogsFollowFrameType `json:"type"`
+type LogsTailFrame struct {
+	Type LogsTailFrameType `json:"type"`
 	// The line, cut at `maxMessageBytes`. Set on `Line`.
 	Record *logline.Record `json:"record,omitempty"`
-	// Something the follow wants the reader to know. Set on `Notice`.
+	// Something the tail wants the reader to know. Set on `Notice`.
 	Notice *tools.LogsNotice `json:"notice,omitempty"`
-	// Why the follow ended: its code, and the reason in the user's words. Set on `Ended`.
+	// Why the tail ended: its code, and the reason in the user's words. Set on `Ended`.
 	Ended *tools.LogsNotice `json:"ended,omitempty"`
 }
 
-// One follow: what to follow, and where it starts. With neither `since` nor `cursor` it starts from now.
-type LogsFollowInput struct {
-	// What is followed. Omitted beside `cursor`, which holds it.
+// One tail: what to tail, and where it starts. With neither `since` nor `cursor` it starts from now.
+type LogsTailInput struct {
+	// What is tailed. Omitted beside `cursor`, which holds it.
 	Scope *logs.Scope `json:"scope,omitempty"`
 	// A start: that moment's lines included. Refused beside `cursor`.
 	Since *time.Time `json:"since,omitempty"`
@@ -127,12 +133,6 @@ type LogsFollowInput struct {
 	Cursor *string `json:"cursor,omitempty"`
 	// Cuts each message; 0 is the server's cap.
 	MaxMessageBytes *int `json:"maxMessageBytes,omitempty"`
-}
-
-// How far the window extends past one end of the range, to show the lines around it: a number of lines, or a span as an ISO 8601 duration such as `PT5M`, at most seven days. Give one.
-type LogsPaddingInput struct {
-	Lines *int    `json:"lines,omitempty"`
-	Span  *string `json:"span,omitempty"`
 }
 
 // One selected line, as the viewer holds it. Cluster text.
@@ -203,29 +203,45 @@ type NonResourceRule struct {
 	NonResourceUrls []string `json:"nonResourceUrls"`
 }
 
-// A rule to add; every string is a pattern but `group`, and empty matches anything. A `namespace` of `[cluster]` is cluster-scoped objects alone.
-type PermissionRuleInput struct {
-	Effect    permissions.Effect `json:"effect"`
-	Class     permissions.Class  `json:"class"`
-	Context   string             `json:"context"`
-	Namespace string             `json:"namespace"`
-	Verb      string             `json:"verb"`
-	Group     string             `json:"group"`
-	Kind      string             `json:"kind"`
+// One account and the mode its target's actions run under. `account` is what a rule's scope names first: a cluster's id, a cloud account; treat it as opaque. `clusterID` is set on Kubernetes, to join onto `clusterCollectionWatch`.
+type PermissionAccountMode struct {
+	Account string `json:"account"`
+	// The account in the user's words: a cluster's kube-context, else the account.
+	Name      string              `json:"name"`
+	ClusterID *apimeta.ClusterID  `json:"clusterID,omitempty"`
+	Mode      permissions.Mode    `json:"mode"`
+	Source    settings.ModeSource `json:"source"`
 }
 
-// The modes and rules sandboxed commands' cluster writes are decided by.
+// A rule to add. A null `principal` or `target` is every one; a rule that allows names a target and an account by a literal first scope segment, and a Kubernetes one names a cluster Settings lists. `scope`, `service`, `operation` and `resource` are patterns, `*` by default.
+type PermissionRuleInput struct {
+	Effect      permissions.Effect      `json:"effect"`
+	AccessLevel permissions.AccessLevel `json:"accessLevel"`
+	Principal   *permissions.Principal  `json:"principal,omitempty"`
+	Target      *permissions.Target     `json:"target,omitempty"`
+	Scope       string                  `json:"scope"`
+	Service     string                  `json:"service"`
+	Operation   string                  `json:"operation"`
+	Resource    string                  `json:"resource"`
+}
+
+// The modes and rules sandboxed commands' requests are decided by.
 type PermissionSettings struct {
-	// The mode of a context nothing else names.
-	DefaultMode permissions.Mode `json:"defaultMode"`
-	// Each known context's mode, by context.
-	Contexts []*settings.ContextModeState `json:"contexts"`
+	Targets []*PermissionTargetModes `json:"targets"`
 	// The user's always rules.
 	Rules []*permissions.Rule `json:"rules"`
-	// The writes that always ask, in words.
-	Destructive []string `json:"destructive"`
-	// The settings fields the file holds a value of that Kstack cannot read, by key: `permissions.defaultMode`, `permissions.modes`, `permissions.rules`.
-	Held []string `json:"held"`
+	// The changes that always ask on a cluster, in words.
+	AlwaysAsks []string `json:"alwaysAsks"`
+	// The changes that ask unless a rule inside a namespace allows them, in words.
+	AccessControl []string `json:"accessControl"`
+}
+
+// A target's default mode and each account's. Kubernetes lists every cluster with a kube-context that is not awaiting deletion; a cloud platform lists the accounts with a mode of their own.
+type PermissionTargetModes struct {
+	Target permissions.Target `json:"target"`
+	// The mode of an account with none of its own.
+	DefaultMode permissions.Mode         `json:"defaultMode"`
+	Accounts    []*PermissionAccountMode `json:"accounts"`
 }
 
 // A provider the sidecar can send a turn to.
@@ -258,7 +274,7 @@ type SandboxConsole struct {
 
 // The Sandbox console's last command, as it runs and once it ends.
 type SandboxConsoleRun struct {
-	// Counts the console's commands since the sidecar started. A gauge keeps its latest value alone, so a watcher tells one command from the next by this.
+	// Counts the console's commands since the sidecar started. A state watch keeps its latest value alone, so a watcher tells one command from the next by this.
 	Number int `json:"number"`
 	// The command as the user typed it. User text: draw it through VisibleText.
 	Command string `json:"command"`
@@ -300,15 +316,17 @@ type SandboxExecutable struct {
 	Ok bool `json:"ok"`
 	// The first non-empty line of its output, redacted. The executable's own text: draw it through VisibleText.
 	Version string `json:"version"`
-	// Why it did not run or did not pass: Bash's first line, `not found on the sandbox's PATH`, `could not start: …` or `not probed yet`; empty when ok.
+	// Why it did not run or did not pass: Bash's first line, `not found on the sandbox's PATH`, `could not start: …` or `not probed yet`; empty when ok, and for one refused.
 	Error string `json:"error"`
+	// Why a registered executable is not probed, in the user's words; null for one Kstack probes. User text: draw it through VisibleText.
+	Refusal *string `json:"refusal,omitempty"`
 }
 
 // The executable probe as a watcher sees it.
 type SandboxExecutablesReport struct {
 	// A probe is running; its reports land in `executables` when it ends.
 	Probing bool `json:"probing"`
-	// How many probes have started since the sidecar did. A gauge keeps its latest value alone, so a probe's start and end can arrive as one frame; a watcher that asked for a probe knows it started once this moved.
+	// How many probes have started since the sidecar did. A state watch keeps its latest value alone, so a probe's start and end can arrive as one frame; a watcher that asked for a probe knows it started once this moved.
 	Probes int `json:"probes"`
 	// Every executable the probe checks, the curated ones then the user's, as the last probe found each. Empty on a machine with no sandbox.
 	Executables []*SandboxExecutable `json:"executables"`
@@ -316,13 +334,13 @@ type SandboxExecutablesReport struct {
 
 // One folder a sandboxed command may read, or read and write.
 type SandboxFolder struct {
-	// The rule's id.
+	// The grant's id.
 	ID string `json:"id"`
 	// The folder, absolute and resolved. User text: draw it through VisibleText.
 	Path  string `json:"path"`
 	Write bool   `json:"write"`
-	// Why the folder fails its check now, so no run takes it; null when it passes.
-	Refused *string `json:"refused,omitempty"`
+	// Why the folder fails its check now, so no run takes it; null when it passes. User text: draw it through VisibleText.
+	Refusal *string `json:"refusal,omitempty"`
 }
 
 // The folders granted, and what no grant opens.
@@ -337,19 +355,31 @@ type SandboxFolders struct {
 	Closed []string `json:"closed"`
 	// The folders a read grant of which draws the wide warning, resolved: the home, each folder over it, and /Volumes on macOS.
 	Wide []string `json:"wide"`
-	// Whether the file's rules cannot be read, which refuses every always grant and revoke until the file is fixed or what Kstack cannot read is discarded.
-	RulesHeld bool `json:"rulesHeld"`
 }
 
-// One folder of the user's PATH, and what the sandbox does with it.
-type SandboxPathEntry struct {
-	// The folder as the shell gave it.
-	Dir string `json:"dir"`
-	// The folder dir resolved to when its state was set; the one the sandbox reads.
-	Target string            `json:"target"`
-	State  SandboxPathState  `json:"state"`
-	Source SandboxPathSource `json:"source"`
-	// Whether target was writable by a group other than an administrators' one, so others in it can add programs to it.
+// The PATH of every sandboxed command, as the user wrote it, and its folders.
+type SandboxPath struct {
+	// As written: folders joined by ':', where $PATH stands for the login shell's PATH and ~ or $HOME for the home. User text: draw it through VisibleText.
+	Value string `json:"value"`
+	// Why Kstack cannot use value, in the user's words; null when it can. While it is set, no sandboxed command starts. Draw it through VisibleText.
+	Refusal *string `json:"refusal,omitempty"`
+	// Each folder of value in order, as a command judges it now. Empty while value is refused, and on a machine with no sandbox.
+	Folders []*SandboxPathFolder `json:"folders"`
+}
+
+// One folder of the PATH setting, as a sandboxed command judges it now.
+type SandboxPathFolder struct {
+	// The folder as expanded. Shell or user text: draw it through VisibleText.
+	Path   string            `json:"path"`
+	Origin SandboxPathOrigin `json:"origin"`
+	// The folder path resolves to, canonical; null when it does not resolve to one a command may search. Draw it through VisibleText.
+	Target   *string `json:"target,omitempty"`
+	Searched bool    `json:"searched"`
+	// Why the folder is left out, in the user's words; null when it is searched. Draw it through VisibleText.
+	Reason *string `json:"reason,omitempty"`
+	// Whether typing target into the setting would include the folder: a shell folder left out only because no command reads it or its group can write it, that the setting does not type already.
+	Addable bool `json:"addable"`
+	// Whether a group other than an administrators' one can add programs to target.
 	Shared bool `json:"shared"`
 }
 
@@ -360,9 +390,9 @@ type Subscription struct {
 type GrantDuration string
 
 const (
-	// For one chat: a rule of the chat's, gone with it.
+	// For one chat: a grant of the chat's, gone with it.
 	GrantDurationChat GrantDuration = "Chat"
-	// For every chat: a rule in the settings file.
+	// For every chat.
 	GrantDurationAlways GrantDuration = "Always"
 )
 
@@ -414,50 +444,50 @@ func (e GrantDuration) MarshalJSON() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-type LogsFollowFrameType string
+type LogsTailFrameType string
 
 const (
-	LogsFollowFrameTypeLine   LogsFollowFrameType = "Line"
-	LogsFollowFrameTypeNotice LogsFollowFrameType = "Notice"
-	LogsFollowFrameTypeEnded  LogsFollowFrameType = "Ended"
+	LogsTailFrameTypeLine   LogsTailFrameType = "Line"
+	LogsTailFrameTypeNotice LogsTailFrameType = "Notice"
+	LogsTailFrameTypeEnded  LogsTailFrameType = "Ended"
 )
 
-var AllLogsFollowFrameType = []LogsFollowFrameType{
-	LogsFollowFrameTypeLine,
-	LogsFollowFrameTypeNotice,
-	LogsFollowFrameTypeEnded,
+var AllLogsTailFrameType = []LogsTailFrameType{
+	LogsTailFrameTypeLine,
+	LogsTailFrameTypeNotice,
+	LogsTailFrameTypeEnded,
 }
 
-func (e LogsFollowFrameType) IsValid() bool {
+func (e LogsTailFrameType) IsValid() bool {
 	switch e {
-	case LogsFollowFrameTypeLine, LogsFollowFrameTypeNotice, LogsFollowFrameTypeEnded:
+	case LogsTailFrameTypeLine, LogsTailFrameTypeNotice, LogsTailFrameTypeEnded:
 		return true
 	}
 	return false
 }
 
-func (e LogsFollowFrameType) String() string {
+func (e LogsTailFrameType) String() string {
 	return string(e)
 }
 
-func (e *LogsFollowFrameType) UnmarshalGQL(v any) error {
+func (e *LogsTailFrameType) UnmarshalGQL(v any) error {
 	str, ok := v.(string)
 	if !ok {
 		return fmt.Errorf("enums must be strings")
 	}
 
-	*e = LogsFollowFrameType(str)
+	*e = LogsTailFrameType(str)
 	if !e.IsValid() {
-		return fmt.Errorf("%s is not a valid LogsFollowFrameType", str)
+		return fmt.Errorf("%s is not a valid LogsTailFrameType", str)
 	}
 	return nil
 }
 
-func (e LogsFollowFrameType) MarshalGQL(w io.Writer) {
+func (e LogsTailFrameType) MarshalGQL(w io.Writer) {
 	_, _ = fmt.Fprint(w, strconv.Quote(e.String()))
 }
 
-func (e *LogsFollowFrameType) UnmarshalJSON(b []byte) error {
+func (e *LogsTailFrameType) UnmarshalJSON(b []byte) error {
 	s, err := strconv.Unquote(string(b))
 	if err != nil {
 		return err
@@ -465,57 +495,57 @@ func (e *LogsFollowFrameType) UnmarshalJSON(b []byte) error {
 	return e.UnmarshalGQL(s)
 }
 
-func (e LogsFollowFrameType) MarshalJSON() ([]byte, error) {
+func (e LogsTailFrameType) MarshalJSON() ([]byte, error) {
 	var buf bytes.Buffer
 	e.MarshalGQL(&buf)
 	return buf.Bytes(), nil
 }
 
-// Whose decision a PATH entry's state is.
-type SandboxPathSource string
+// Where a folder of the PATH setting came from.
+type SandboxPathOrigin string
 
 const (
-	// Kstack's, when it read the login shell's PATH.
-	SandboxPathSourceShell SandboxPathSource = "Shell"
-	// The user's, by Include or Remove.
-	SandboxPathSourceUser SandboxPathSource = "User"
+	// The login shell's PATH, spliced in for $PATH. Searched only when every sandboxed command reads it already and no group but an administrators' one can add programs to it.
+	SandboxPathOriginShell SandboxPathOrigin = "Shell"
+	// A folder the user typed: their read grant, held to a folder grant's checks.
+	SandboxPathOriginTyped SandboxPathOrigin = "Typed"
 )
 
-var AllSandboxPathSource = []SandboxPathSource{
-	SandboxPathSourceShell,
-	SandboxPathSourceUser,
+var AllSandboxPathOrigin = []SandboxPathOrigin{
+	SandboxPathOriginShell,
+	SandboxPathOriginTyped,
 }
 
-func (e SandboxPathSource) IsValid() bool {
+func (e SandboxPathOrigin) IsValid() bool {
 	switch e {
-	case SandboxPathSourceShell, SandboxPathSourceUser:
+	case SandboxPathOriginShell, SandboxPathOriginTyped:
 		return true
 	}
 	return false
 }
 
-func (e SandboxPathSource) String() string {
+func (e SandboxPathOrigin) String() string {
 	return string(e)
 }
 
-func (e *SandboxPathSource) UnmarshalGQL(v any) error {
+func (e *SandboxPathOrigin) UnmarshalGQL(v any) error {
 	str, ok := v.(string)
 	if !ok {
 		return fmt.Errorf("enums must be strings")
 	}
 
-	*e = SandboxPathSource(str)
+	*e = SandboxPathOrigin(str)
 	if !e.IsValid() {
-		return fmt.Errorf("%s is not a valid SandboxPathSource", str)
+		return fmt.Errorf("%s is not a valid SandboxPathOrigin", str)
 	}
 	return nil
 }
 
-func (e SandboxPathSource) MarshalGQL(w io.Writer) {
+func (e SandboxPathOrigin) MarshalGQL(w io.Writer) {
 	_, _ = fmt.Fprint(w, strconv.Quote(e.String()))
 }
 
-func (e *SandboxPathSource) UnmarshalJSON(b []byte) error {
+func (e *SandboxPathOrigin) UnmarshalJSON(b []byte) error {
 	s, err := strconv.Unquote(string(b))
 	if err != nil {
 		return err
@@ -523,68 +553,7 @@ func (e *SandboxPathSource) UnmarshalJSON(b []byte) error {
 	return e.UnmarshalGQL(s)
 }
 
-func (e SandboxPathSource) MarshalJSON() ([]byte, error) {
-	var buf bytes.Buffer
-	e.MarshalGQL(&buf)
-	return buf.Bytes(), nil
-}
-
-// What the sandbox does with one folder of the user's PATH.
-type SandboxPathState string
-
-const (
-	// On the sandbox's PATH and readable in it.
-	SandboxPathStateAdopted SandboxPathState = "Adopted"
-	// Listed by the shell and waiting for the user: adopting it would open more to commands, or its group can add programs to it.
-	SandboxPathStatePending SandboxPathState = "Pending"
-	// Removed by the user, and kept so a launch does not adopt it again.
-	SandboxPathStateGone SandboxPathState = "Gone"
-)
-
-var AllSandboxPathState = []SandboxPathState{
-	SandboxPathStateAdopted,
-	SandboxPathStatePending,
-	SandboxPathStateGone,
-}
-
-func (e SandboxPathState) IsValid() bool {
-	switch e {
-	case SandboxPathStateAdopted, SandboxPathStatePending, SandboxPathStateGone:
-		return true
-	}
-	return false
-}
-
-func (e SandboxPathState) String() string {
-	return string(e)
-}
-
-func (e *SandboxPathState) UnmarshalGQL(v any) error {
-	str, ok := v.(string)
-	if !ok {
-		return fmt.Errorf("enums must be strings")
-	}
-
-	*e = SandboxPathState(str)
-	if !e.IsValid() {
-		return fmt.Errorf("%s is not a valid SandboxPathState", str)
-	}
-	return nil
-}
-
-func (e SandboxPathState) MarshalGQL(w io.Writer) {
-	_, _ = fmt.Fprint(w, strconv.Quote(e.String()))
-}
-
-func (e *SandboxPathState) UnmarshalJSON(b []byte) error {
-	s, err := strconv.Unquote(string(b))
-	if err != nil {
-		return err
-	}
-	return e.UnmarshalGQL(s)
-}
-
-func (e SandboxPathState) MarshalJSON() ([]byte, error) {
+func (e SandboxPathOrigin) MarshalJSON() ([]byte, error) {
 	var buf bytes.Buffer
 	e.MarshalGQL(&buf)
 	return buf.Bytes(), nil

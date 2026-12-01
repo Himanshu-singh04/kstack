@@ -22,13 +22,14 @@ import { useCallback, useState } from 'react';
 import { useMutation } from 'urql';
 
 import { graphql } from '@/gql';
-import type { SandboxExecutablesWatchSubscription } from '@/gql/graphql';
-import { refusalOf } from '@/lib/graphql/refusal';
-import { perFrame, useWatchSubscription } from '@/lib/graphql/use-watch-subscription';
+import type { SandboxExecutablesStateWatchSubscription } from '@/gql/graphql';
+import { refusalOf, savedUnread } from '@/lib/graphql/refusal';
+import { stateWatchReducer } from '@/lib/graphql/state-watch';
+import { useFoldedSubscription } from '@/lib/graphql/use-folded-subscription';
 
-const SandboxExecutablesWatchDocument = graphql(`
-  subscription SandboxExecutablesWatch {
-    sandboxExecutablesWatch {
+const SandboxExecutablesStateWatchDocument = graphql(`
+  subscription SandboxExecutablesStateWatch {
+    sandboxExecutablesStateWatch {
       probing
       probes
       executables {
@@ -42,6 +43,7 @@ const SandboxExecutablesWatchDocument = graphql(`
         ok
         version
         error
+        refusal
       }
     }
   }
@@ -71,12 +73,12 @@ const SandboxExecutableRemoveMutation = graphql(`
   }
 `);
 
-type SandboxExecutablesReport = SandboxExecutablesWatchSubscription['sandboxExecutablesWatch'];
+type SandboxExecutablesReport = SandboxExecutablesStateWatchSubscription['sandboxExecutablesStateWatch'];
 export type SandboxExecutable = SandboxExecutablesReport['executables'][number];
 
-// A gauge: the last frame is the whole state.
-const lastReport = perFrame<SandboxExecutablesWatchSubscription, SandboxExecutablesReport>(
-  (_, data) => data.sandboxExecutablesWatch,
+// A state watch: the last frame is the whole state.
+const lastReport = stateWatchReducer(
+  (data: SandboxExecutablesStateWatchSubscription) => data.sandboxExecutablesStateWatch,
 );
 
 export type SandboxExecutables = {
@@ -91,18 +93,18 @@ export type SandboxExecutables = {
   registerError: string | null;
   removeError: string | null;
   probe: () => Promise<void>;
-  /** Registers name with invocation, or `<name> --version` when it is empty; true once it is taken. */
+  /** Registers name with invocation, or `<name> --version` when it is empty; true once it is taken, even when its answer could not be read. */
   register: (name: string, invocation: string) => Promise<boolean>;
   remove: (name: string) => Promise<void>;
 };
 
 export function useSandboxExecutables(): SandboxExecutables {
-  const { data } = useWatchSubscription({ query: SandboxExecutablesWatchDocument }, lastReport);
+  const { data } = useFoldedSubscription({ query: SandboxExecutablesStateWatchDocument }, lastReport);
   const [, probeMutation] = useMutation(SandboxExecutablesProbeMutation);
   const [, registerMutation] = useMutation(SandboxExecutableRegisterMutation);
   const [, removeMutation] = useMutation(SandboxExecutableRemoveMutation);
   // The mutation's answer and the watch's frame arrive in no fixed order, and
-  // the gauge can fold a short probe's start into its end, so from the press
+  // the state watch can fold a short probe's start into its end, so from the press
   // the button is held down until the watch's count of probes moves past the
   // one seen at the press, or the mutation is refused.
   const [startedAt, setStartedAt] = useState<number | null>(null);
@@ -126,7 +128,8 @@ export function useSandboxExecutables(): SandboxExecutables {
       const { error } = await registerMutation({ name, invocation: invocation === '' ? null : invocation });
       setChanging(false);
       setRegisterError(refusalOf(error));
-      return !error;
+      // A register that took though its answer could not be read is taken.
+      return !error || savedUnread(error);
     },
     [registerMutation],
   );

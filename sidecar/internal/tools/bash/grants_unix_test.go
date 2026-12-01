@@ -18,6 +18,7 @@ package bash
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,9 +26,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
 	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
 	"github.com/kstackhq/kstack/sidecar/internal/run/session"
+	"github.com/kstackhq/kstack/sidecar/internal/services/settings"
 )
 
 // grantedRun runs one command through a fake sandbox with folders granted,
@@ -38,7 +41,7 @@ func grantedRun(t *testing.T, tl *Tool, folders []session.Folder) sandbox.Policy
 	tl.sandboxer = fake
 	rt := testRuntime(t)
 	if folders != nil {
-		rt.Session.Folders = func(context.Context) []session.Folder { return folders }
+		rt.Session.Folders = func(context.Context) ([]session.Folder, error) { return folders, nil }
 	}
 	text, isError := tl.Run(t.Context(), rt, command("true"))
 	require.False(t, isError, text)
@@ -113,8 +116,8 @@ func TestAGrantThatFailsTheCheckIsLeftOut(t *testing.T) {
 	require.NoError(t, os.RemoveAll(homeLink))
 	require.NoError(t, os.Symlink(base, homeLink))
 	rt := testRuntime(t)
-	rt.Session.Folders = func(context.Context) []session.Folder {
-		return []session.Folder{{Path: svc}, {Path: homeLink}}
+	rt.Session.Folders = func(context.Context) ([]session.Folder, error) {
+		return []session.Folder{{Path: svc}, {Path: homeLink}}, nil
 	}
 	text, isError := tl.Run(t.Context(), rt, command("true"))
 	require.False(t, isError, "the run starts: %s", text)
@@ -151,7 +154,7 @@ func grantedHome(t *testing.T, tl *Tool) (home, data string) {
 func runIn(t *testing.T, tl *Tool, line string, folders ...session.Folder) (string, bool) {
 	t.Helper()
 	rt := testRuntime(t)
-	rt.Session.Folders = func(context.Context) []session.Folder { return folders }
+	rt.Session.Folders = func(context.Context) ([]session.Folder, error) { return folders, nil }
 	return tl.Run(t.Context(), rt, command(line))
 }
 
@@ -199,4 +202,57 @@ func TestAReadWriteGrantIsWritten(t *testing.T) {
 	text, isError = runIn(t, tl, "echo hi > "+filepath.Join(ro, "x"), session.Folder{Path: ro})
 	assert.True(t, isError, text)
 	assert.NoFileExists(t, filepath.Join(ro, "x"), "a read grant is not written")
+}
+
+// A run carries the folders holding the links Kstack followed, and a
+// read-write grant of one is left out of it: a command that can write one
+// could repoint the link.
+func TestAReadWriteGrantOfALinkParentIsLeftOut(t *testing.T) {
+	tl := tool(t)
+	_, p := folders(t, "cache", "big/kstack")
+	cache, target := p[0], p[1]
+	link := filepath.Join(cache, "kstack")
+	require.NoError(t, os.Symlink(target, link))
+	tl.links = []realpath.Link{{Name: link, Parent: cache}}
+
+	got := grantedRun(t, tl, []session.Folder{{Path: cache, Write: true}})
+
+	assert.Equal(t, []string{cache}, got.Always.LinkParents)
+	assert.NotContains(t, got.Files.Write, cache)
+	assert.NoError(t, got.Check())
+}
+
+// A read of the granted folders that fails fails the run before anything
+// starts: it never runs with no grant.
+func TestAFoldersReadThatFailsFailsTheRun(t *testing.T) {
+	tl := tool(t)
+	fake := &fakeSandboxer{}
+	tl.sandboxer = fake
+	rt := testRuntime(t)
+	rt.Session.Folders = func(context.Context) ([]session.Folder, error) { return nil, errors.New("folders unread") }
+	text, isError := tl.Run(t.Context(), rt, command("true"))
+	assert.True(t, isError)
+	assert.Contains(t, text, "Kstack could not read the folders granted.")
+	assert.Empty(t, fake.seen())
+}
+
+// A run reads its PATH once: a typed folder the user removes after the run's
+// start is still one its grant check refuses a write grant on, as the run
+// still searches it.
+func TestARunKeepsItsNoWriteAfterTheSettingChanges(t *testing.T) {
+	tl := tool(t)
+	_, p := folders(t, "tools")
+	reads := 0
+	tl.pathList = func(context.Context) (settings.RunPath, error) {
+		reads++
+		if reads > 1 {
+			return settings.RunPath{}, nil
+		}
+		return settings.RunPath{Search: []settings.PathFolder{{Path: p[0], Origin: settings.OriginTyped}}, NoWrite: p}, nil
+	}
+
+	got := grantedRun(t, tl, []session.Folder{{Path: p[0], Write: true}})
+	assert.Equal(t, 1, reads, "one read per run")
+	assert.NotContains(t, got.Files.Write, p[0], "the run's own PATH refuses the write grant")
+	assert.Contains(t, got.Files.Read, p[0], "and searches the folder")
 }

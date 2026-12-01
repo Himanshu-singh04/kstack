@@ -123,7 +123,11 @@ func (t *Tool) Approval(ctx context.Context, rt tools.Runtime, raw json.RawMessa
 	if _, ok := fileguard.Under(tools.WorkspacePath(rt.Dir), path); ok {
 		return tools.Approval{Skip: true}, nil
 	}
-	if folder, ok := t.fence.Granted(ctx, rt.Session.GrantedFolders(ctx), path); ok && folder.Write {
+	granted, err := rt.Session.GrantedFolders(ctx)
+	if err != nil {
+		return tools.Approval{}, tools.FoldersUnread(Name, err)
+	}
+	if folder, ok := t.fence.Granted(ctx, granted, path); ok && folder.Write {
 		return tools.Approval{Skip: true, Folder: &folder}, nil
 	}
 	return tools.Approval{}, nil
@@ -258,7 +262,7 @@ func (t *Tool) editFile(ctx context.Context, rt tools.Runtime, path string, fold
 			return edited{}, errSame
 		}
 	}
-	n, err := matches(text, from, in.All)
+	n, err := matches(text, from, in.All, strings.Index)
 	if err != nil {
 		return edited{}, matchRefusal(err, text, n, from, in.Old)
 	}
@@ -284,9 +288,10 @@ var (
 
 // matches is how many occurrences of old in text the edit replaces: every
 // non-overlapping one with all, else one, which must be the only match and
-// have no other overlapping it. The overlap probe is one more Index, never a
-// walk of every overlap, which costs len(old) per match.
-func matches(text, old string, all bool) (int, error) {
+// have no other overlapping it. Past the count, it finds the match and probes
+// for an overlap with two scans, so its work is linear in len(text). old is
+// never empty, which check refuses. index is strings.Index.
+func matches(text, old string, all bool, index func(s, substr string) int) (int, error) {
 	n := strings.Count(text, old)
 	switch {
 	case n == 0:
@@ -295,7 +300,7 @@ func matches(text, old string, all bool) (int, error) {
 		return n, nil
 	case n > 1:
 		return n, errSeveral
-	case strings.Contains(text[strings.Index(text, old)+1:], old):
+	case index(text[index(text, old)+1:], old) >= 0:
 		return 1, errOverlap
 	}
 	return 1, nil
@@ -512,11 +517,15 @@ type input struct {
 	All  bool
 }
 
-// parse reads an object whose keys are file_path, old_string, new_string and
-// replace_all, each spelled exactly and at most once, with nothing after it, as
-// write's parse does. Each value's type is checked off its token, since a
-// typed decode takes null as the zero value.
-func parse(raw json.RawMessage) (input, error) {
+// parse is parseWithin tools.FileLimit, the bound a call's strings take.
+func parse(raw json.RawMessage) (input, error) { return parseWithin(raw, tools.FileLimit) }
+
+// parseWithin reads an object whose keys are file_path, old_string, new_string
+// and replace_all, each spelled exactly and at most once, with nothing after
+// it, as write's does, and whose strings are each at most limit bytes. Each
+// value's type is checked off its token, since a typed decode takes null as
+// the zero value.
+func parseWithin(raw json.RawMessage, limit int) (input, error) {
 	var in input
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -559,7 +568,7 @@ func parse(raw json.RawMessage) (input, error) {
 		return input{}, errInput
 	}
 	if in.Path == "" || !seen["old_string"] || !seen["new_string"] ||
-		len(in.Old) > tools.FileLimit || len(in.New) > tools.FileLimit {
+		len(in.Old) > limit || len(in.New) > limit {
 		return input{}, errInput
 	}
 	return in, nil

@@ -16,37 +16,52 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Two seams: the sandbox query and urql, whose queries answer from state and
-// whose mutations are one mock, told apart by the operation they send.
-const { sandboxState, settingsState, refusedState, mutateMock, queryArgs, reexecuteMock } = vi.hoisted(() => {
+// Four seams: the sandbox query, the clusters watch, the cloud platforms
+// offered, and urql, whose query
+// answers from state and whose mutations are one mock, told apart by the
+// operation they send.
+const {
+  sandboxState,
+  clustersState,
+  settingsState,
+  queryErrorState,
+  mutateMock,
+  queryArgs,
+  reexecuteMock,
+  platformsState,
+} = vi.hoisted(() => {
   const sandbox: { current: { available: boolean | undefined } } = { current: { available: true } };
-  const settingsHeld: { current: unknown } = { current: undefined };
-  const refused: { current: unknown[] } = { current: [] };
+  const queryError: { current: unknown } = { current: undefined };
+  const clusters: { current: unknown[] | null } = { current: null };
+  const settingsValue: { current: unknown } = { current: undefined };
   const args: unknown[] = [];
   return {
     sandboxState: sandbox,
-    settingsState: settingsHeld,
-    refusedState: refused,
+    clustersState: clusters,
+    settingsState: settingsValue,
+    queryErrorState: queryError,
     mutateMock: vi.fn(),
     queryArgs: args,
     reexecuteMock: vi.fn(),
+    platformsState: { current: ['AWS'] as string[] | undefined },
   };
 });
 vi.mock('@/lib/sandbox', () => ({ useSandbox: () => ({ ...sandboxState.current, failed: false, retry: () => {} }) }));
+vi.mock('@/lib/sandbox-cloud-access', () => ({
+  useSandboxCloudAccess: () => ({ platforms: platformsState.current, readFailed: false }),
+}));
+vi.mock('@/lib/clusters', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/clusters')>()),
+  useClusters: () => ({ clusters: clustersState.current, connected: true }),
+}));
 vi.mock('urql', () => ({
   useQuery: (args: { query: unknown }) => {
     queryArgs.push(args);
-    return [
-      {
-        data: JSON.stringify(args.query).includes('settingsRefused')
-          ? { settingsRefused: refusedState.current }
-          : { permissionSettings: settingsState.current },
-      },
-      reexecuteMock,
-    ];
+    const data = settingsState.current ? { permissionSettingsGet: settingsState.current } : undefined;
+    return [{ data, error: queryErrorState.current }, reexecuteMock];
   },
   useMutation: (doc: unknown) => {
-    const name = /permission[A-Za-z]+/.exec(JSON.stringify(doc))![0];
+    const name = /permission[A-Za-z]*/.exec(JSON.stringify(doc))![0];
     return [{}, (vars: unknown) => mutateMock(name, vars)];
   },
 }));
@@ -55,31 +70,56 @@ const { PermissionSettings } = await import('./permissions');
 
 const allow = {
   id: 'r1',
-  line: 'Allow cluster writes in dev-eks / team-a',
+  line: 'Allow writes in dev-eks / team-a',
   effect: 'Allow',
-  class: 'UpstreamWrite',
-  context: 'dev-eks',
-  namespace: 'team-a',
-  verb: '',
-  group: '',
-  kind: '',
+  accessLevel: 'Write',
+  principal: null,
+  target: 'Kubernetes',
+  scope: 'c1/team-a',
+  service: '*',
+  operation: '*',
+  resource: '*',
 };
 
-function settings(over: Record<string, unknown> = {}) {
+// A Kubernetes account of cluster id, as the sidecar lists it.
+const clusterMode = (
+  id: string,
+  mode: string,
+  source: string,
+): { account: string; name: string; clusterID: string | null; mode: string; source: string } => ({
+  account: id,
+  name: id,
+  clusterID: id,
+  mode,
+  source,
+});
+
+function settings(
+  over: Record<string, unknown> = {},
+  clusterModes = [clusterMode('c1', 'Ask', 'Default'), clusterMode('c2', 'ReadOnly', 'Entry')],
+) {
   return {
-    defaultMode: 'Ask',
-    contexts: [
-      { context: 'dev-eks', mode: 'Ask', source: 'Default', pattern: '', own: false },
-      { context: 'prod-eu', mode: 'ReadOnly', source: 'Refused', pattern: '', own: false },
-      { context: 'qa', mode: 'Auto', source: 'Entry', pattern: 'qa', own: true },
-      { context: 'staging', mode: 'Auto', source: 'Entry', pattern: 'stag*', own: false },
+    targets: [
+      { target: 'Kubernetes', defaultMode: 'Ask', accounts: clusterModes },
+      {
+        target: 'AWS',
+        defaultMode: 'ReadOnly',
+        accounts: [{ account: '123456789012', name: '123456789012', clusterID: null, mode: 'Auto', source: 'Entry' }],
+      },
+      { target: 'GitHub', defaultMode: 'Ask', accounts: [] },
     ],
     rules: [allow],
-    destructive: ['Deleting a namespace', 'Any change to roles'],
-    held: [],
+    alwaysAsks: ['Deleting a namespace'],
+    accessControl: ['Any change to roles'],
     ...over,
   };
 }
+
+// A record of the clusters watch, named name or, with none, by its context.
+const cluster = (id: string, context: string, name: string | null = null) => ({
+  id,
+  spec: { name, source: { kubeconfig: { context } } },
+});
 
 const row = (context: string) => screen.getByRole('listitem', { name: context });
 const rules = () => screen.getByRole('group', { name: 'Rules' });
@@ -89,8 +129,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   queryArgs.length = 0;
   sandboxState.current = { available: true };
+  platformsState.current = ['AWS'];
   settingsState.current = settings();
-  refusedState.current = [];
+  queryErrorState.current = undefined;
+  clustersState.current = [cluster('c1', 'dev-eks'), cluster('c2', 'prod-eu', 'Production')];
   mutateMock.mockResolvedValue({ data: {} });
 });
 
@@ -137,51 +179,127 @@ describe('PermissionSettings', () => {
     expect(card).toHaveTextContent('Every change to the cluster, and showing Secret data, asks you first.');
     expect(card).not.toHaveTextContent('Every change to the cluster is refused.');
     await user.click(screen.getByRole('tab', { name: 'Auto' }));
-    expect(mutateMock).toHaveBeenCalledWith('permissionDefaultModeSet', { mode: 'Auto' });
+    expect(mutateMock).toHaveBeenCalledWith('permissionDefaultModeSet', { target: 'Kubernetes', mode: 'Auto' });
   });
 
-  it("draws each context's mode and where it comes from", () => {
+  it("draws each cluster's mode by its name off the clusters watch, and where it comes from", () => {
     render(<PermissionSettings />);
-    expect(screen.getByRole('group', { name: 'Contexts' })).toHaveTextContent(
-      'A context follows the default mode unless a pattern or its own entry sets one.',
+    expect(screen.getByRole('group', { name: 'Clusters' })).toHaveTextContent(
+      'A cluster follows the default mode unless you set one for it.',
     );
     expect(row('dev-eks')).toHaveTextContent('Default mode');
-    expect(row('prod-eu')).toHaveTextContent('read-only until the file is fixed');
-    expect(row('qa')).toHaveTextContent('Set for this context');
-    expect(row('staging')).toHaveTextContent('From pattern stag*');
-    expect(within(row('staging')).getByRole('combobox')).toHaveValue('Auto');
+    expect(row('Production (prod-eu)')).toHaveTextContent('Set for this cluster');
+    expect(within(row('Production (prod-eu)')).getByRole('combobox')).toHaveValue('ReadOnly');
   });
 
-  it("sets and clears a context's mode", async () => {
+  // The default mode and the rules need no cluster's name, so they draw while
+  // the clusters watch reconnects.
+  it('draws a mode only once the clusters watch delivers its cluster', () => {
+    clustersState.current = null;
+    const { unmount } = render(<PermissionSettings />);
+    expect(screen.getByRole('tab', { name: 'Ask', selected: true })).toBeInTheDocument();
+    expect(rules()).toHaveTextContent(allow.line);
+    expect(within(screen.getByRole('group', { name: 'Clusters' })).queryAllByRole('listitem')).toHaveLength(0);
+    unmount();
+
+    clustersState.current = [cluster('c2', 'prod-eu', 'Production')];
+    render(<PermissionSettings />);
+    expect(within(screen.getByRole('group', { name: 'Clusters' })).getAllByRole('listitem')).toHaveLength(1);
+  });
+
+  // Display names are the user's and need not be unique.
+  it('names each cluster by its context too, so two of one name are told apart', async () => {
+    const user = userEvent.setup();
+    clustersState.current = [cluster('c1', 'prod-a', 'Prod'), cluster('c2', 'prod-b', 'Prod')];
+    render(<PermissionSettings />);
+    expect(row('Prod (prod-a)')).toHaveTextContent('prod-a · Default mode');
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Mode of Prod (prod-b)' }), 'Auto');
+    expect(mutateMock).toHaveBeenCalledWith('permissionModeSet', { target: 'Kubernetes', account: 'c2', mode: 'Auto' });
+  });
+
+  it('says why the permissions could not be read, and asks again', async () => {
+    const user = userEvent.setup();
+    settingsState.current = undefined;
+    queryErrorState.current = { graphQLErrors: [{ message: 'no such table: permission_rules' }] };
+    render(<PermissionSettings />);
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Kstack could not read the permissions: no such table: permission_rules',
+    );
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(reexecuteMock).toHaveBeenCalledWith({ requestPolicy: 'network-only' });
+  });
+
+  it('draws nothing while the permissions are read', () => {
+    settingsState.current = undefined;
+    const { container } = render(<PermissionSettings />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  // An edit that took, whose answer could not be read, is taken: the form
+  // closes, and the pane says what happened.
+  it('closes the form when an edit took though its answer could not be read', async () => {
+    const user = userEvent.setup();
+    mutateMock.mockResolvedValue({
+      error: {
+        graphQLErrors: [
+          {
+            message: 'The change was saved, but Kstack could not read the settings back.',
+            extensions: { code: 'KSTACK_SAVED_UNREAD' },
+          },
+        ],
+      },
+    });
+    render(<PermissionSettings />);
+
+    await user.click(actions());
+    await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+    await user.type(screen.getByLabelText('Verb'), 'patch');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(mutateMock).toHaveBeenCalledWith('permissionRuleUpdate', expect.objectContaining({ id: 'r1' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The change was saved');
+    expect(screen.queryByRole('form', { name: 'Edit rule' })).toBeNull();
+  });
+
+  it("sets and clears a cluster's mode by its id", async () => {
     const user = userEvent.setup();
     render(<PermissionSettings />);
 
     await user.selectOptions(within(row('dev-eks')).getByRole('combobox'), 'Auto');
-    expect(mutateMock).toHaveBeenCalledWith('permissionModeSet', { context: 'dev-eks', mode: 'Auto' });
-    await user.click(within(row('qa')).getByRole('button', { name: 'Clear' }));
-    expect(mutateMock).toHaveBeenCalledWith('permissionModeClear', { context: 'qa' });
+    expect(mutateMock).toHaveBeenCalledWith('permissionModeSet', { target: 'Kubernetes', account: 'c1', mode: 'Auto' });
+    await user.click(within(row('Production (prod-eu)')).getByRole('button', { name: 'Clear' }));
+    expect(mutateMock).toHaveBeenCalledWith('permissionModeClear', { target: 'Kubernetes', account: 'c2' });
   });
 
-  // Clear removes a context's own entry; a pattern it matches is not its own.
-  it('offers Clear for an own entry alone', () => {
+  it('offers Clear for a mode of its own alone', () => {
     render(<PermissionSettings />);
-    expect(within(row('staging')).queryByRole('button', { name: 'Clear' })).toBeNull();
     expect(within(row('dev-eks')).queryByRole('button', { name: 'Clear' })).toBeNull();
   });
 
-  it('spells the context and its pattern out', () => {
-    settingsState.current = settings({
-      contexts: [{ context: 'prod\u202Eue', mode: 'Ask', source: 'Entry', pattern: 'prod\u202E*', own: false }],
-    });
+  it("spells the cluster's name out", () => {
+    clustersState.current = [cluster('c1', 'prod\u202Eue')];
+    settingsState.current = settings({}, [clusterMode('c1', 'Ask', 'Default')]);
     render(<PermissionSettings />);
 
     const marks = row('prod\u202Eue').querySelectorAll('mark');
-    expect(marks).toHaveLength(2);
-    marks.forEach((mark) => expect(mark).toHaveTextContent('\\u{202E}'));
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveTextContent('\\u{202E}');
   });
 
   // Placeholder: no query yet says what applies to one context.
   it('draws the Showing filter held on All clusters, listing each context', () => {
+    // A record naming no context, as the watch can hold, lists none, and two
+    // clusters of one context, from two kubeconfig files, list it once.
+    clustersState.current = [
+      ...clustersState.current!,
+      { id: 'c3', spec: { name: 'Cloud', source: {} } },
+      cluster('c4', 'dev-eks', 'Dev again'),
+    ];
+    settingsState.current = settings({}, [
+      clusterMode('c1', 'Ask', 'Default'),
+      clusterMode('c2', 'ReadOnly', 'Entry'),
+      clusterMode('c3', 'Ask', 'Default'),
+      clusterMode('c4', 'Ask', 'Default'),
+    ]);
     render(<PermissionSettings />);
     const showing = screen.getByRole('combobox', { name: 'Showing' });
     expect(showing).toBeDisabled();
@@ -190,16 +308,116 @@ describe('PermissionSettings', () => {
       within(showing)
         .getAllByRole('option')
         .map((o) => o.textContent),
-    ).toEqual(['All clusters', 'dev-eks', 'prod-eu', 'qa', 'staging']);
+    ).toEqual(['All clusters', 'dev-eks', 'prod-eu']);
   });
 
-  it('lists what always asks behind the Default mode info', async () => {
+  it('lists what always asks, and what asks unless a namespace rule allows it, behind the Default mode info', async () => {
     const user = userEvent.setup();
     render(<PermissionSettings />);
     await user.click(screen.getByRole('button', { name: 'What modes and rules cannot change' }));
     const popup = await screen.findByRole('dialog');
-    expect(popup).toHaveTextContent('Deleting a namespace');
-    expect(popup).toHaveTextContent('Any change to roles');
+    expect(within(popup).getByRole('region', { name: 'Always asks, in every mode' })).toHaveTextContent(
+      'Deleting a namespace',
+    );
+    expect(
+      within(popup).getByRole('region', { name: 'Asks unless a rule inside a namespace allows it' }),
+    ).toHaveTextContent('Any change to roles');
+  });
+
+  // A cloud platform's section shows its default mode, each account with its
+  // own, and a form adding one by id; one switched off says so.
+  it("draws an offered cloud platform's modes, and adds an account by id", async () => {
+    const user = userEvent.setup();
+    render(<PermissionSettings />);
+    expect(screen.getByRole('group', { name: 'GitHub' })).toHaveTextContent(
+      'Off: sandboxed commands do not reach GitHub.',
+    );
+    const aws = screen.getByRole('group', { name: 'AWS' });
+    expect(within(aws).getByRole('combobox', { name: 'Default mode of AWS' })).toHaveValue('ReadOnly');
+    expect(within(aws).getByRole('combobox', { name: 'Mode of 123456789012' })).toHaveValue('Auto');
+
+    await user.selectOptions(within(aws).getByRole('combobox', { name: 'Default mode of AWS' }), 'Ask');
+    expect(mutateMock).toHaveBeenCalledWith('permissionDefaultModeSet', { target: 'AWS', mode: 'Ask' });
+    await user.click(within(aws).getByRole('button', { name: 'Clear' }));
+    expect(mutateMock).toHaveBeenCalledWith('permissionModeClear', { target: 'AWS', account: '123456789012' });
+
+    const form = within(aws).getByRole('form', { name: 'Add an account to AWS' });
+    expect(within(form).getByRole('button', { name: 'Add account' })).toBeDisabled();
+    await user.type(within(form).getByLabelText('Account'), ' 210987654321 ');
+    await user.selectOptions(within(form).getByLabelText('Mode'), 'Auto');
+    await user.click(within(form).getByRole('button', { name: 'Add account' }));
+    expect(mutateMock).toHaveBeenCalledWith('permissionModeSet', {
+      target: 'AWS',
+      account: '210987654321',
+      mode: 'Auto',
+    });
+    expect(within(form).getByLabelText('Account')).toHaveValue('');
+  });
+
+  it("sets an account's own mode, and keeps an account the sidecar refused", async () => {
+    const user = userEvent.setup();
+    render(<PermissionSettings />);
+    const aws = screen.getByRole('group', { name: 'AWS' });
+    await user.selectOptions(within(aws).getByRole('combobox', { name: 'Mode of 123456789012' }), 'ReadOnly');
+    expect(mutateMock).toHaveBeenCalledWith('permissionModeSet', {
+      target: 'AWS',
+      account: '123456789012',
+      mode: 'ReadOnly',
+    });
+
+    mutateMock.mockResolvedValue({ error: { graphQLErrors: [{ message: 'an account is one name' }] } });
+    const form = within(aws).getByRole('form', { name: 'Add an account to AWS' });
+    await user.type(within(form).getByLabelText('Account'), 'a/b');
+    await user.click(within(form).getByRole('button', { name: 'Add account' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('an account is one name');
+    expect(within(form).getByLabelText('Account')).toHaveValue('a/b');
+  });
+
+  // The sidecar always lists Kubernetes, and each of its accounts names a
+  // cluster; an answer that does not still draws, with no cluster row.
+  it('draws no cluster for an answer naming no Kubernetes account', () => {
+    settingsState.current = settings({}, [
+      { account: 'x', name: 'x', clusterID: null, mode: 'Ask', source: 'Default' },
+    ]);
+    const { unmount } = render(<PermissionSettings />);
+    expect(screen.queryByRole('listitem', { name: 'x' })).toBeNull();
+    unmount();
+    const answer = settings();
+    settingsState.current = { ...answer, targets: answer.targets.filter((t) => t.target !== 'Kubernetes') };
+    render(<PermissionSettings />);
+    expect(screen.getByRole('group', { name: 'AWS' })).toBeInTheDocument();
+  });
+
+  // A platform switched off can be set up before a run reaches it, and a rule
+  // for it opens with its target.
+  it('shows a cloud platform switched off, and says so', async () => {
+    const user = userEvent.setup();
+    platformsState.current = [];
+    settingsState.current = settings({
+      rules: [{ ...allow, line: 'Allow writes in AWS 123456789012', target: 'AWS', scope: '123456789012/**' }],
+    });
+    render(<PermissionSettings />);
+    expect(screen.getByRole('group', { name: 'AWS' })).toHaveTextContent('Off: sandboxed commands do not reach AWS.');
+    await user.click(within(rules()).getByRole('button', { name: 'Actions for Allow writes in AWS 123456789012' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Edit' }));
+    expect(screen.getByLabelText('Reaches')).toHaveValue('AWS');
+  });
+
+  it("says nothing of a platform's switch it could not read", () => {
+    platformsState.current = undefined;
+    render(<PermissionSettings />);
+    expect(screen.getByRole('group', { name: 'AWS' })).not.toHaveTextContent('Off:');
+  });
+
+  it("names an offered cloud platform's accounts in the rule form", async () => {
+    const user = userEvent.setup();
+    render(<PermissionSettings />);
+    await user.click(screen.getByRole('button', { name: 'Add rule' }));
+    await user.selectOptions(screen.getByLabelText('Reaches'), 'AWS');
+    await user.click(screen.getByRole('button', { name: 'Add' }));
+    expect(mutateMock).toHaveBeenCalledWith('permissionRuleAdd', {
+      input: expect.objectContaining({ target: 'AWS', scope: '123456789012/**' }),
+    });
   });
 
   it('draws the chat grants and what ran without asking as coming soon', () => {
@@ -212,26 +430,33 @@ describe('PermissionSettings', () => {
     const user = userEvent.setup();
     render(<PermissionSettings />);
 
-    expect(rules()).toHaveTextContent('Allow cluster writes in dev-eks / team-a');
+    expect(rules()).toHaveTextContent('Allow writes in dev-eks / team-a');
     await user.click(actions());
     await user.click(await screen.findByRole('menuitem', { name: 'Remove' }));
     expect(mutateMock).toHaveBeenCalledWith('permissionRuleRemove', { id: 'r1' });
   });
 
-  it('adds a rule', async () => {
+  it('adds a rule on a cluster it names as the Clusters card does', async () => {
     const user = userEvent.setup();
     render(<PermissionSettings />);
 
     await user.click(screen.getByRole('button', { name: 'Add rule' }));
+    await user.selectOptions(screen.getByLabelText('Cluster'), 'Production (prod-eu)');
     await user.type(screen.getByLabelText('Resource'), 'deployments');
     await user.click(screen.getByRole('button', { name: 'Add' }));
     expect(mutateMock).toHaveBeenCalledWith('permissionRuleAdd', {
-      input: expect.objectContaining({ effect: 'Allow', class: 'UpstreamWrite', kind: 'deployments' }),
+      input: expect.objectContaining({
+        effect: 'Allow',
+        accessLevel: 'Write',
+        target: 'Kubernetes',
+        scope: 'c2/**',
+        resource: 'deployments',
+      }),
     });
   });
 
   // urql's cache gives each rule a __typename, which the rule input refuses.
-  it('edits a rule by adding the edit, then removing the original', async () => {
+  it('edits a rule by its id, in one mutation', async () => {
     const user = userEvent.setup();
     settingsState.current = settings({ rules: [{ __typename: 'PermissionRule', ...allow }] });
     render(<PermissionSettings />);
@@ -242,24 +467,25 @@ describe('PermissionSettings', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
     expect(mutateMock.mock.calls).toEqual([
       [
-        'permissionRuleAdd',
+        'permissionRuleUpdate',
         {
+          id: 'r1',
           input: {
             effect: 'Allow',
-            class: 'UpstreamWrite',
-            context: 'dev-eks',
-            namespace: 'team-a',
-            verb: 'patch',
-            group: '',
-            kind: '',
+            accessLevel: 'Write',
+            principal: null,
+            target: 'Kubernetes',
+            scope: 'c1/team-a',
+            service: '*',
+            operation: 'patch',
+            resource: '*',
           },
         },
       ],
-      ['permissionRuleRemove', { id: 'r1' }],
     ]);
   });
 
-  it('removes nothing when an edit is refused, and says why', async () => {
+  it('keeps the rule when an edit is refused, and says why', async () => {
     const user = userEvent.setup();
     mutateMock.mockResolvedValue({ error: { graphQLErrors: [{ message: 'rules: a destructive rule cannot allow' }] } });
     render(<PermissionSettings />);
@@ -269,7 +495,7 @@ describe('PermissionSettings', () => {
     await user.type(screen.getByLabelText('Verb'), 'patch');
     await user.click(screen.getByRole('button', { name: 'Save' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('rules: a destructive rule cannot allow');
-    expect(mutateMock).not.toHaveBeenCalledWith('permissionRuleRemove', expect.anything());
+    expect(screen.getByRole('form', { name: 'Edit rule' })).toBeInTheDocument();
   });
 
   it('says why a mutation was refused', async () => {
@@ -282,95 +508,5 @@ describe('PermissionSettings', () => {
     await user.click(screen.getByRole('button', { name: 'Add rule' }));
     await user.click(screen.getByRole('button', { name: 'Add' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('rules: names a class its provider does not have');
-  });
-
-  it("draws a held field's refused values, holds its edits, and discards behind a confirm", async () => {
-    const user = userEvent.setup();
-    settingsState.current = settings({ held: ['permissions.rules'] });
-    refusedState.current = [
-      { field: 'permissions.rules', value: '{"id":"b","class":9}', reason: 'names a class its provider does not have' },
-      { field: 'permissions.modes', value: 'x', reason: 'not held, so not drawn' },
-    ];
-    render(<PermissionSettings />);
-
-    const held = screen.getByRole('region', { name: 'Rules Kstack cannot read' });
-    expect(held).toHaveTextContent('{"id":"b","class":9}');
-    expect(held).toHaveTextContent('names a class its provider does not have');
-    expect(held).toHaveTextContent(
-      'Every cluster write is refused, and Secret data stays redacted, until the file is fixed.',
-    );
-    expect(screen.queryByText('not held, so not drawn')).toBeNull();
-    expect(actions()).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Add rule' })).toBeDisabled();
-
-    await user.click(within(held).getByRole('button', { name: 'Discard what Kstack cannot read' }));
-    expect(mutateMock).not.toHaveBeenCalled();
-    expect(screen.getByRole('dialog')).toHaveTextContent('{"id":"b","class":9}');
-    await user.click(screen.getByRole('button', { name: 'Discard' }));
-    expect(mutateMock).toHaveBeenCalledWith('permissionDiscardRefused', { field: 'permissions.rules' });
-  });
-
-  it('discards held modes behind a confirm', async () => {
-    const user = userEvent.setup();
-    settingsState.current = settings({ held: ['permissions.modes'] });
-    refusedState.current = [{ field: 'permissions.modes', value: 'x', reason: 'names a mode there is not' }];
-    render(<PermissionSettings />);
-
-    const held = screen.getByRole('region', { name: 'Modes Kstack cannot read' });
-    await user.click(within(held).getByRole('button', { name: 'Discard what Kstack cannot read' }));
-    await user.click(screen.getByRole('button', { name: 'Discard' }));
-    expect(mutateMock).toHaveBeenCalledWith('permissionDiscardRefused', { field: 'permissions.modes' });
-  });
-
-  it('discards nothing when the confirm is cancelled or dismissed', async () => {
-    const user = userEvent.setup();
-    settingsState.current = settings({ held: ['permissions.modes'] });
-    refusedState.current = [{ field: 'permissions.modes', value: 'x', reason: 'names a mode there is not' }];
-    render(<PermissionSettings />);
-
-    const held = screen.getByRole('region', { name: 'Modes Kstack cannot read' });
-    const discard = within(held).getByRole('button', { name: 'Discard what Kstack cannot read' });
-    await user.click(discard);
-    await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByText('Discard what Kstack cannot read?')).not.toBeInTheDocument();
-
-    await user.click(discard);
-    await user.keyboard('{Escape}');
-    expect(screen.queryByText('Discard what Kstack cannot read?')).not.toBeInTheDocument();
-    expect(mutateMock).not.toHaveBeenCalledWith('permissionDiscardRefused', expect.anything());
-  });
-
-  it('holds the context pickers while modes is held, and says why', () => {
-    settingsState.current = settings({ held: ['permissions.modes'] });
-    render(<PermissionSettings />);
-    expect(within(row('dev-eks')).getByRole('combobox')).toBeDisabled();
-    expect(screen.getByRole('region', { name: 'Modes Kstack cannot read' })).toHaveTextContent(
-      'Every context is read-only',
-    );
-  });
-
-  it('says why a default mode was refused, above its picker, while it is held', () => {
-    refusedState.current = [
-      { field: 'permissions.defaultMode', value: '"readonly"', reason: 'is not read-only, ask or auto' },
-    ];
-    settingsState.current = settings({ held: ['permissions.defaultMode'] });
-    const { unmount } = render(<PermissionSettings />);
-    expect(screen.getByText(/is not read-only, ask or auto/)).toBeInTheDocument();
-    unmount();
-
-    // Setting the default mode fixes it; the refusal at open is history.
-    settingsState.current = settings();
-    render(<PermissionSettings />);
-    expect(screen.queryByText(/is not read-only, ask or auto/)).toBeNull();
-  });
-
-  it('selects no default mode while it is held, so picking read-only sends it', async () => {
-    const user = userEvent.setup();
-    settingsState.current = settings({ defaultMode: 'ReadOnly', held: ['permissions.defaultMode'] });
-    render(<PermissionSettings />);
-
-    expect(screen.queryByRole('tab', { selected: true })).toBeNull();
-    await user.click(screen.getByRole('tab', { name: 'Read-only' }));
-    expect(mutateMock).toHaveBeenCalledWith('permissionDefaultModeSet', { mode: 'ReadOnly' });
   });
 });

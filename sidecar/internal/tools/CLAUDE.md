@@ -6,6 +6,8 @@ Each package directly under `tools/` is one tool; `box.go`, `tool.go`, `save.go`
 confines a run (sandbox, permissions, proxy, session) is `internal/run/CLAUDE.md`; who calls a tool
 and files its rows is `internal/agent/CLAUDE.md`.
 
+Every data access here is named for its contract: [`docs/data-access.md`](../../../docs/data-access.md).
+
 ## The box
 
 Every tool the model can call. **A tool's kind is the interfaces it implements** (`tool.go`):
@@ -100,7 +102,7 @@ under `tools/` is one). Its errors are values, so each tool words its own refusa
   workspace by name, a name under `OpenWorkspace`'s root; else the path, once `Holds` finds it
   outside. A `File`'s methods are the path forms or the root forms.
 - **A granted folder is reached by handle** (`grant.go`, `walk.go`). `WithHidden` gives the fence
-  the zones' `Never` and `Closed` paths, **resolved on every comparison, never cached**.
+  the zones' `Never` and `Closed` paths, **compared as files each time, never cached**.
   `Granted(ctx, folders, path)` resolves on a goroutine abandoned when `ctx` ends (a dead network
   mount blocks in a syscall), answering false so the tool asks. `Walk(folder, path)` opens `/` as an
   `os.Root` and walks down without following links, compares each handle with the closed paths, and
@@ -232,8 +234,8 @@ construction. No capability ships yet.
 ## Bash (`tools/bash`)
 
 **A turn can run a command, once the user says so.** `app.go`'s `chatTools` is the one
-`tools.NewBox`; it offers Bash wherever `bash.New` finds a shell. `sandboxStatusOf` builds the one
-`sandbox.Status`: `NetworkAvailable` is true wherever the sandbox is on macOS and only with a
+`tools.NewBox`; it offers Bash wherever `bash.New` finds a shell. `sandboxStateOf` builds the one
+`sandbox.State`: `NetworkAvailable` is true wherever the sandbox is on macOS and only with a
 `pasta` that passed the probe on Linux, and a sandbox with no shell clears the network answer with
 it (`TestNoShellOffersNoNetwork`). Tests that want bash whatever the machine's login shell clear
 `SHELL` (the `tool` helper does). The tool's words are `bash/prompts/` (`schema.json`,
@@ -260,12 +262,14 @@ turn](../../../docs/security/2026-09-22-bash-offered-to-every-turn.md).
 [Bash runs in a sandbox](../../../docs/security/2026-09-28-bash-runs-in-a-sandbox.md), [a run cannot
 replace its own paths](../../../docs/security/2026-09-30-a-run-cannot-replace-its-own-paths.md).
 
-- Its directory (`<runtime>/runs/<pid>-*`) holds `kubeconfig` and `proxy.sock` outside the
+- Its directory (`<runtime>/runs/<pid>-*`) holds `kubeconfig` and `px`, the forwarder's socket, outside the
   workspace; a socket path must fit (`checkSocketPath`). `TMPDIR` is `<cache>/tmp/<pid>-*`, on
   macOS seeded with xcrun's cache → [record](../../../docs/security/2026-09-30-a-run-starts-with-xcruns-cache.md).
   A gone sidecar's entries are swept by its lock → [ADR](../../../docs/adr/2026-10-17-a-run-directory-is-reclaimed-by-its-sidecars-lock.md).
-- **`PATH` is frozen at start** (`path.go`); with no entry it is `/nonexistent`, never empty (that
-  searches the working directory). → [ADR](../../../docs/adr/2026-10-02-path-is-the-login-shells-filtered-and-frozen.md).
+- **`PATH` is read once at start** (`path.go`, `readPath`): one `RunPath` gives its search and
+  grant check, each folder checked by origin (`settings.RunCheck`); a failed read starts no run.
+  With no folder it is `/nonexistent`, since an empty one searches `.`.
+  → [ADR](../../../docs/adr/2026-11-24-the-sandbox-path-is-one-setting-the-user-writes.md).
 - **The environment is one table** (`env.go`); nothing else of the process's passes. `ZDOTDIR` is
   the run directory, so `zsh -c` never sources a workspace `.zshenv`. The user's variables
   (`userEnv`, read before the run makes anything; a failed read fails it) follow `LANG` and `TZ`. A name the table sets joins
@@ -278,7 +282,8 @@ replace its own paths](../../../docs/security/2026-09-30-a-run-cannot-replace-it
 - **Whatever can hang on a network mount is built on a goroutine abandoned when the context ends.**
 - The cluster's kubectl cache is keyed by `serverKey(uid)`; the kubeconfig names a fixed server →
   [ADR](../../../docs/adr/2026-10-17-a-sandboxed-kubeconfig-names-a-fixed-server.md).
-- The policy is `workspacePolicy`; folder grants are rechecked at the run (`grantRules`) →
+- The policy is `workspacePolicy`; folder grants are rechecked at the run (`grantRules`), and a
+  read of them that fails fails the run →
   [ADR](../../../docs/adr/2026-10-04-a-folder-grant-is-a-rule.md), [path
   grants](../../../docs/security/2026-10-04-path-grants.md). Limits →
   [ADR](../../../docs/adr/2026-10-02-process-limits-are-set-inside-the-run.md).
@@ -288,8 +293,8 @@ replace its own paths](../../../docs/security/2026-09-30-a-run-cannot-replace-it
 
 **A run with a cluster or a cloud platform serves its door on its socket** (`proxy.go`): one server
 routing by transport and `Host` to the cluster's grant (`upstream.go`) and each cloud platform's, anything else
-the cluster grant's 401. The door authenticates nothing; a cloud platform's route reads its switch
-on every request and refuses an upgrade. The claim watches the record and revokes on disable, mark or delete. A claim that
+the cluster grant's 401. The door authenticates nothing and refuses a cloud platform's upgrade; a
+cloud platform's grant's `Admit` checks the token, then the switch: off is `401`. The claim watches the record and revokes on disable, mark or delete. A claim that
 cannot be made still runs the command, answering each request not connectable. A background
 command's writes are refused. **The run ends in order** (`sandboxedRun.end`) — every grant, server,
 handlers joined, claim, directory — so no request reaches the user once `Run` returns. → [cluster
@@ -298,11 +303,11 @@ engine](../../../docs/security/2026-10-02-the-permissions-engine.md), [Secret da
 read](../../../docs/security/2026-10-05-secret-data-is-a-permissioned-read.md).
 
 **A cloud platform joins a run through `CloudPlatform`** (`cloud.go`), a list `app` hands `bash.New`
-in `Cloud` with each switch's reader: `builtCloudPlatforms` (`app/cloudplatforms_unix.go`), and none
+in `Cloud` beside their switches: `builtCloudPlatforms` (`app/cloudplatforms_unix.go`), and none
 on a machine with no sandbox. A run of a chat or a subagent mounts each cloud platform whose
-switch is on at its start; a monitor's and the probe's mount none. `Mount` gets the port, the run's
-directories and the grant's inputs (`cloudAskerFor`: the runtime's asker as `cloudAsker`, or a
-refusal naming the cloud platform), and answers routes, variables and a `runproxy.Grant`. Two routes
+switch is on at its start (none if unreadable); a monitor's and the probe's mount none. `Mount` gets the port, the run's
+directories and the grant's inputs (`cloudAskerFor`: the runtime's asker, answering a duration,
+or a refusal naming the platform), and answers routes, variables and a `runproxy.Grant`. Two routes
 on one host, two values for one variable, or a failed mount fail the run and end what was made; a
 proxy variable brings `NO_PROXY=127.0.0.1`. **A mount's rules**: every value comes from the mount,
 never the sidecar's environment; its grant takes `cloudLimits`; a file it writes goes through `writeNew`, 0600 and `O_EXCL`, under the run's directory,
@@ -325,16 +330,17 @@ endpoint is the door. A mount waits `azureMountWait` for the login, then mounts 
 [ADR](../../../docs/adr/2026-11-17-a-sandboxed-command-reaches-azure-through-a-token-injecting-proxy.md).
 
 **The executable probe** (`executableprobe.go`) runs each executable in the sandbox, **never through
-a shell**, with no cluster and no network. **Every disk read outside Kstack's directories is bounded**
+a shell**, with no cluster and no network. It checks each registered one itself (`executableList`):
+one `CheckExecutable` refuses never runs. **Every disk read outside Kstack's directories is bounded**
 (`onDisk`), so a dead mount fails one probe and holds neither the queue nor `Close`. One probe runs
 at once. Its report reaches the user alone, never a model: `sandboxExecutablesProbe` starts one
 (`StartProbe`) and answers at once, since a probe can outlast the host's request budget, and
-`sandboxExecutablesWatch` is the gauge its end reaches (`ProbeState` folded with the settings into
+`sandboxExecutablesStateWatch` is what its end reaches (`ProbeState` folded with the settings into
 one `SandboxExecutablesReport`).
 
 **The Sandbox console** (`console.go`) runs one typed command at a time as a chat's sandboxed call,
 in a `scratchDir`, as `session.Console`: the always folders (`SetAlwaysFolders`), no asker (so no
-cluster change) and no cloud platform. `sandboxConsoleWatch` is its gauge. →
+cluster change) and no cloud platform. `sandboxConsoleStateWatch` watches it. →
 [record](../../../docs/security/2026-11-21-the-sandbox-console.md).
 
 **A command runs where its request shows** (`resolveWorkdir`): its `workdir`, else the workspace. A
@@ -369,13 +375,14 @@ starts, then clears the `exec.Cmd`'s `Cancel`. The chat holds the task from ther
 
 **The file tools** (`internal/tools/read`, `write`, `edit`) classify a path **by name alone** in
 `Approval`, touching nothing on disk: unasked in the chat's directory (Read) or workspace (Write,
-Edit), and in a granted folder through `Fence.Walk` alone; refused elsewhere in Kstack's
+Edit), and in a granted folder through `Fence.Walk` alone (a read of the folders granted that fails
+refuses the call, `tools.FoldersUnread`); refused elsewhere in Kstack's
 directories; asked for the rest. **File work runs on a goroutine** (`fetch`, `write`, `edit`): a
 stat on a dead mount blocks where no context reaches. Refusals are words, never a Go error's text.
 Read redacts the whole file and sets the path's **stamp** (hash, `Whole` when shown unchanged);
 Write needs a matching `Whole` stamp and Edit a matching one, so the model Reads first. Edit refuses
-a `new_string` holding `safe.Redacted`, and `matches` uses `strings.Count` plus one
-`strings.Index` — never a walk of every overlap, which is quadratic. → [security records: read any
+a `new_string` holding `safe.Redacted`, and `matches` uses `strings.Count` plus two
+scans to probe for an overlap, linear in the file's length. → [security records: read any
 approved file](../../../docs/security/2026-09-23-read-any-approved-file.md), [the write
 tool](../../../docs/security/2026-09-24-write-tool.md), [the edit
 tool](../../../docs/security/2026-09-24-edit-tool.md).

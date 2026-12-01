@@ -7,7 +7,6 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -60,20 +59,12 @@ type Config struct {
 	// KubeconfigPath is an explicit kubeconfig path; empty uses clientcmd's
 	// default-loading rules.
 	KubeconfigPath string
-	// DataDir holds what a user would lose, CacheDir what Kstack rebuilds, and
-	// RuntimeDir what lives for a session. Each is required and absolute.
-	DataDir    string
-	CacheDir   string
-	RuntimeDir string
-	// LogDir is where the host logs, which is Kstack's own too: a grant of the
-	// home must not open it. Empty when the sidecar logs to stderr alone.
-	LogDir string
-	// ConfigDir is where the host keeps host.json, fenced like LogDir. Empty
-	// when the host has none.
-	ConfigDir string
-	// StateDir is where the host keeps the window frame and the webview's
-	// profile, fenced like LogDir. Empty when the host has none.
-	StateDir string
+	// Folders is where Kstack keeps its files, from ResolveFolders: the data
+	// holds what a user would lose, the cache what Kstack rebuilds, and the
+	// runtime folder what lives for a session. Its layout is every folder of
+	// Kstack's on this platform, the host's included. Each is fenced, so a
+	// grant of the home opens none of them.
+	Folders Folders
 	// OAuthIssuerURL is Kstack's OAuth issuer, whose discovery document names
 	// the endpoints.
 	OAuthIssuerURL string
@@ -192,24 +183,6 @@ func New(ctx context.Context, cfg Config) (*App, error) {
 	}, nil
 }
 
-// makeDirs refuses a directory that is empty or relative, and makes each one
-// owner-only when it is missing, which only a run without the host needs.
-func makeDirs(cfg Config) error {
-	for _, d := range []struct{ flag, path string }{
-		{"--data-dir", cfg.DataDir},
-		{"--cache-dir", cfg.CacheDir},
-		{"--runtime-dir", cfg.RuntimeDir},
-	} {
-		if !filepath.IsAbs(d.path) {
-			return fmt.Errorf("%s must be an absolute path, not %q", d.flag, d.path)
-		}
-		if err := os.MkdirAll(d.path, 0o700); err != nil {
-			return fmt.Errorf("make %s: %w", d.flag, err)
-		}
-	}
-	return nil
-}
-
 // Protocols is what the http.Server mounting an App speaks: HTTP/1.1 for
 // GraphQL, and unencrypted HTTP/2 with prior knowledge for gRPC.
 func Protocols() *http.Protocols {
@@ -301,43 +274,57 @@ type sandboxer interface {
 	Never(home string) []string
 }
 
-// newSettingsService is the user's settings and the frozen PATH kept in
-// them. The sync judges an entry, and a grant a folder, by what a sandboxed run
-// of the bash tool's shell reads, and by the paths no rule opens, Kstack's
-// directories (denied) among them. Refresh PATH runs the login shell in sb as
-// the launch does, its TMPDIR under tmpDir. Each reads the denied-always list
+// newSettingsService is the user's settings and the login shell's PATH kept
+// with them. A PATH folder and a folder grant are judged by what a sandboxed run
+// of the bash tool's shell reads, by the paths no rule opens, Kstack's
+// directories (kstack.DeniedDirs) among them, and by the links Kstack
+// followed to them. Refresh PATH runs the login shell in sb as the launch
+// does, its TMPDIR under kstack.TmpDir. Each reads the denied-always list
 // afresh, as a run does: it lists the other users' homes, which can appear
-// while the sidecar runs. On a machine with no sandbox it syncs nothing, keeps
+// while the sidecar runs. On a machine with no sandbox it stores no PATH, keeps
 // no fault and refuses every folder.
-func newSettingsService(store *settings.Store, sb sandboxer, shell *bash.Tool, status sandbox.Status, denied []string, fault, tmpDir string) *settings.Service {
-	if !status.Available {
-		return settings.NewService(store, nil, nil, "")
+func newSettingsService(store *settings.Store, sb sandboxer, shell *bash.Tool, state sandbox.State, kstack bash.Paths, fault string) *settings.Service {
+	if !state.Available {
+		return settings.NewService(store, nil, nil, nil, "")
 	}
 	home, _ := os.UserHomeDir()
 	zones := func() settings.Zones {
 		return settings.Zones{
-			Never: slices.Concat(sb.Never(home), denied), Open: sb.System(home, shell.Shell()).Files, Home: home, NoWrite: sandbox.NoWrite(home),
+			Never: slices.Concat(sb.Never(home), kstack.DeniedDirs), Open: sb.System(home, shell.Shell()).Files, Home: home, NoWrite: sandbox.NoWrite(home),
+			Links: kstack.Links,
 		}
 	}
-	return settings.NewService(store, zones, shellPathResolver(sb, home, denied, tmpDir), fault)
+	return settings.NewService(store, zones, shellPathResolver(sb, home, kstack.DeniedDirs, kstack.TmpDir), filepath.SplitList(bash.DefaultPath), fault)
 }
 
-// syncPath folds the launch's PATH into the stored list, and answers whether
-// it changed it. A sync that fails changes nothing and is not a startup
-// error.
-func syncPath(ctx context.Context, svc *settings.Service, path []string) bool {
-	changed, err := svc.SyncPath(ctx, path)
+// setShellPath stores the PATH the launch read from the login shell, and
+// answers whether it changed the stored one. A write that fails changes
+// nothing and is not a startup error.
+func setShellPath(ctx context.Context, svc *settings.Service, path []string) bool {
+	changed, err := svc.SetShellPath(ctx, path)
 	if err != nil {
-		slog.Warn("PATH not synced", "err", err)
+		slog.Warn("shell PATH not stored", "err", err)
 	}
 	return changed
 }
 
-// sandboxStatusOf is whether sandboxed Bash is offered: a sandbox with no shell
+// probeExecutables reads the registered executables and starts a probe of
+// them. A read that fails starts none, the curated executables' included, and
+// is a warning, not a startup error.
+func probeExecutables(ctx context.Context, read func(context.Context) ([]settings.Executable, error), start func([]settings.Executable)) {
+	registered, err := read(ctx)
+	if err != nil {
+		slog.Warn("executables not read; no probe started", "err", err)
+		return
+	}
+	start(registered)
+}
+
+// sandboxStateOf is whether sandboxed Bash is offered: a sandbox with no shell
 // has no command to confine.
-func sandboxStatusOf(shellFound bool, probed sandbox.Status) sandbox.Status {
+func sandboxStateOf(shellFound bool, probed sandbox.State) sandbox.State {
 	if !shellFound {
-		return sandbox.Status{Reason: "no shell was found"}
+		return sandbox.State{Reason: "no shell was found"}
 	}
 	return probed
 }

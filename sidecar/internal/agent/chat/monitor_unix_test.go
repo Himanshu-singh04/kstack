@@ -38,6 +38,7 @@ import (
 	"github.com/kstackhq/kstack/sidecar/internal/llm"
 	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
 	"github.com/kstackhq/kstack/sidecar/internal/services/cluster"
+	"github.com/kstackhq/kstack/sidecar/internal/services/settings"
 	"github.com/kstackhq/kstack/sidecar/internal/tools"
 	"github.com/kstackhq/kstack/sidecar/internal/tools/bash"
 )
@@ -46,7 +47,7 @@ import (
 // test binary as both.
 func TestMain(m *testing.M) {
 	if code, ok := sandbox.Main(os.Args); ok {
-		os.Exit(code)
+		testutil.ExitHelper(code)
 	}
 	os.Exit(m.Run())
 }
@@ -113,9 +114,9 @@ func (clusterRecords) Get(_ context.Context, id apimeta.ClusterID) (*cluster.Clu
 	return c, nil
 }
 
-// Watch sends nothing until the run ends, so no claim is revoked.
-func (clusterRecords) Watch(ctx context.Context, _ apimeta.ClusterID) (*cluster.Stream[cluster.ClusterWatchFrame], error) {
-	return cluster.NewStream(ctx, func(ctx context.Context, _ chan<- cluster.ClusterWatchFrame) error {
+// WatchCollectionByID sends nothing until the run ends, so no claim is revoked.
+func (clusterRecords) WatchCollectionByID(ctx context.Context, _ apimeta.ClusterID) (*cluster.Stream[cluster.ClusterCollectionWatchFrame], error) {
+	return cluster.NewStream(ctx, func(ctx context.Context, _ chan<- cluster.ClusterCollectionWatchFrame) error {
 		<-ctx.Done()
 		return nil
 	}), nil
@@ -164,18 +165,28 @@ func startSandboxRig(t *testing.T) sandboxRig {
 		ShellDir: filepath.Join(runtime, "shell"), RunsDir: filepath.Join(runtime, "runs"),
 		TmpDir: filepath.Join(cache, "tmp"), KubectlDir: filepath.Join(cache, "kubectl"),
 		DeniedDirs: []string{data, cache, runtime},
-	}, 0, sb, clusterService{api: api}, nil, nil, bash.Cloud{})
+	}, 0, sb, clusterService{api: api}, defaultPath, nil, bash.Cloud{})
 	if !ok {
 		t.Skip("no bash found on this machine")
 	}
 	box, lists := testBox(tool)
-	s, err := newService(openTestDB(t, data), chatsDirIn(data), monitorDirIn(data), fakeLLM(), &stubClusterCards{}, nil, box, lists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(openTestDB(t, data), chatsDirIn(data), monitorDirIn(data), fakeLLM(), &stubClusterCards{}, nil, box, lists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	startPrepared(t, s)
 	home := grantable(t, s)
 	setMonitoring(t, s.db, "7", true)
 	setMonitoring(t, s.db, "8", true)
 	return sandboxRig{s: s, sb: sb, api: api, home: home}
+}
+
+// defaultPath is the platform's default PATH, as the shell's: what a run
+// searches before the login shell was ever read.
+func defaultPath(context.Context) (settings.RunPath, error) {
+	var list settings.RunPath
+	for _, dir := range filepath.SplitList(bash.DefaultPath) {
+		list.Search = append(list.Search, settings.PathFolder{Path: dir, Origin: settings.OriginShell})
+	}
+	return list, nil
 }
 
 // monitorRuns runs one monitor reply on clusterID asking for calls, and answers
@@ -261,12 +272,12 @@ func TestAMonitorWriteIsRefusedAndRecorded(t *testing.T) {
 		assert.Contains(t, row.result, "Forbidden", "call %d", i)
 	}
 	for i := range writes {
-		assert.Contains(t, rows[i].result, "this context is read-only", "write %d", i)
+		assert.Contains(t, rows[i].result, "it is never allowed", "write %d", i)
 	}
 	assert.Empty(t, r.api.requests(), "nothing reached the cluster")
 	want := make([][2]string, len(writes))
 	for i := range want {
-		want[i] = [2]string{string(ApprovalRefused), "this context is read-only"}
+		want[i] = [2]string{string(ApprovalRefused), "it is never allowed"}
 	}
 	assert.Equal(t, want, refusedActions(t, r), "one refused row per write, none for the reads refused before classification")
 }
@@ -284,7 +295,7 @@ func TestAMonitorReadsASecretRedactedAndRecorded(t *testing.T) {
 		assert.Contains(t, row.result, "W3JlZGFjdGVkXQ==", "read %d is redacted", i)
 		assert.NotContains(t, row.result, "aHVudGVyMg==", "read %d", i)
 	}
-	refused := [2]string{string(ApprovalRefused), "this session never reads Secret data"}
+	refused := [2]string{string(ApprovalRefused), "it is never allowed"}
 	assert.Equal(t, [][2]string{refused, refused}, refusedActions(t, r))
 }
 
@@ -348,7 +359,7 @@ func TestAChatsFoldersNeverReachTheMonitor(t *testing.T) {
 
 	monitor := r.monitorRuns(t, "7", bashCall(read))[0]
 
-	assert.Empty(t, monitorSession().GrantedFolders(t.Context()))
+	assert.Empty(t, grantedFolders(t, monitorSession()))
 	assert.NotContains(t, monitor.result, "always-granted")
 	assert.NotContains(t, monitor.result, "chat-granted")
 }

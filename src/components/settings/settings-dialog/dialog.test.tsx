@@ -36,16 +36,26 @@ vi.mock('./clusters', () => ({
 
 vi.mock('./sandbox', () => ({ SandboxSettings: () => <p>The sandbox</p> }));
 
-// The Permissions pane draws over these two hooks; its own test covers the rest.
+// The Permissions pane draws over these hooks; its own test covers the rest.
 const { sandboxAvailable } = vi.hoisted(() => ({ sandboxAvailable: { current: true } }));
 vi.mock('@/lib/sandbox', () => ({ useSandbox: () => ({ available: sandboxAvailable.current }) }));
+vi.mock('@/lib/clusters', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/clusters')>()),
+  useClusters: () => ({ clusters: [], connected: true }),
+}));
 vi.mock('@/lib/permission-settings', () => ({
   usePermissionSettings: () => ({
-    settings: { defaultMode: 'Ask', contexts: [], rules: [], destructive: [], held: [] },
-    refused: [],
+    settings: {
+      targets: [{ target: 'Kubernetes', defaultMode: 'Ask', accounts: [] }],
+      rules: [],
+      alwaysAsks: [],
+      accessControl: [],
+    },
     error: null,
-    held: () => false,
   }),
+}));
+vi.mock('@/lib/sandbox-cloud-access', () => ({
+  useSandboxCloudAccess: () => ({ platforms: [], readFailed: false }),
 }));
 
 vi.mock('./connectors', () => ({ ConnectorsSettings: () => <p>The connectors</p> }));

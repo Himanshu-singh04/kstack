@@ -14,7 +14,7 @@
 
 // The Settings dialog's Clusters tab: every kubeconfig cluster Kstack tracks,
 // then the archived ones, each with its cache size and its actions. An action
-// writes through and the row redraws from clustersWatch; a failure reaches the
+// writes through and the row redraws from clusterCollectionWatch; a failure reaches the
 // error bus through the client.
 import { Button } from '@kubetail/ui/elements/button';
 import {
@@ -30,9 +30,10 @@ import { type ReactNode } from 'react';
 import { useMutation } from 'urql';
 
 import { VisibleText } from '@/components/primitives/visible-text';
-import { useCacheContents } from '@/lib/cluster-diagnostics';
+import { useClusterCacheStatsStateWatch } from '@/lib/cluster-diagnostics';
 import {
   ClusterCacheClearMutation,
+  ClusterDefaultSetMutation,
   ClusterDeleteMutation,
   ClusterEnabledSetMutation,
   ClusterSyncEnabledSetMutation,
@@ -83,7 +84,7 @@ function ClusterRow({ cluster }: { cluster: Cluster }) {
   const { spec, activeCache } = cluster;
   const source = cluster.status.source.kubeconfig;
   const title = spec.name || spec.source.kubeconfig?.context || '—';
-  const contents = useCacheContents(cluster.id, activeCache?.id ?? '', !activeCache);
+  const contents = useClusterCacheStatsStateWatch(cluster.id, activeCache?.id ?? '', !activeCache);
   const stored = activeCache && contents?.exists ? contents : null;
   return (
     <li className="flex items-center gap-3 px-4 py-2.5">
@@ -95,6 +96,7 @@ function ClusterRow({ cluster }: { cluster: Cluster }) {
           >
             <VisibleText text={title} />
           </span>
+          {spec.isDefault && <Badge>Default</Badge>}
           {!spec.enabled && <Badge>Disabled</Badge>}
           {spec.enabled && !spec.syncEnabled && <Badge>Sync paused</Badge>}
         </div>
@@ -119,6 +121,7 @@ function ClusterRow({ cluster }: { cluster: Cluster }) {
 
 function RowMenu({ cluster, title, onDisk }: { cluster: Cluster; title: string; onDisk: boolean }) {
   const { id, spec, activeCache } = cluster;
+  const [, setDefault] = useMutation(ClusterDefaultSetMutation);
   const [, setSyncEnabled] = useMutation(ClusterSyncEnabledSetMutation);
   const [, setEnabled] = useMutation(ClusterEnabledSetMutation);
   const [, clearCache] = useMutation(ClusterCacheClearMutation);
@@ -131,11 +134,16 @@ function RowMenu({ cluster, title, onDisk }: { cluster: Cluster; title: string; 
         <Ellipsis className="size-4" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" side="bottom">
-        {/* Sync means nothing on a disabled cluster. */}
+        {/* A disabled cluster can be neither the default nor synced. */}
         {spec.enabled && (
-          <DropdownMenuItem onClick={() => void setSyncEnabled({ id, syncEnabled: !spec.syncEnabled })}>
-            {spec.syncEnabled ? 'Pause syncing' : 'Resume syncing'}
-          </DropdownMenuItem>
+          <>
+            <DropdownMenuItem onClick={() => void setDefault({ id, isDefault: !spec.isDefault })}>
+              {spec.isDefault ? 'Remove as default' : 'Set as default'}
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => void setSyncEnabled({ id, syncEnabled: !spec.syncEnabled })}>
+              {spec.syncEnabled ? 'Pause syncing' : 'Resume syncing'}
+            </DropdownMenuItem>
+          </>
         )}
         <DropdownMenuItem onClick={() => void setEnabled({ id, enabled: !spec.enabled })}>
           {spec.enabled ? 'Disable' : 'Enable'}

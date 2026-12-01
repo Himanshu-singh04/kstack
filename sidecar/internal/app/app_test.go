@@ -1,9 +1,11 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -21,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kstackhq/kstack/sidecar/internal/appdb/appdbtest"
 	"github.com/kstackhq/kstack/sidecar/internal/services/providercredentials"
 	"github.com/kstackhq/kstack/sidecar/internal/services/settings"
 	"google.golang.org/grpc"
@@ -28,6 +31,7 @@ import (
 
 	"github.com/kstackhq/kstack/sidecar/grpc/authpb"
 	"github.com/kstackhq/kstack/sidecar/internal/agent/catalog"
+	"github.com/kstackhq/kstack/sidecar/internal/app/layout"
 	"github.com/kstackhq/kstack/sidecar/internal/appdb"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/apimeta"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/filelock"
@@ -241,10 +245,6 @@ func newTestApp(t *testing.T) (*App, string) {
 
 	a, err := New(t.Context(), withDirs(t, Config{
 		KubeconfigPath: kubeconfig,
-		// A real data dir so app.db lands in the per-test temp dir — with an
-		// empty DataDir New would create app.db relative to the test's
-		// working directory (the package dir).
-		DataDir: t.TempDir(),
 	}))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = a.Close() })
@@ -252,15 +252,24 @@ func newTestApp(t *testing.T) (*App, string) {
 	return a, kubeconfig
 }
 
-// withDirs gives a config the directories it leaves empty, each a temp
-// directory of its own, and no cloud platform unless it brings one, so no
-// test runs the machine's own gcloud.
+// withDirs gives a config the folders it leaves empty, from testFolders,
+// and no cloud platform unless it brings one, so no test runs the machine's
+// own gcloud.
 func withDirs(t *testing.T, cfg Config) Config {
 	t.Helper()
-	for _, dir := range []*string{&cfg.DataDir, &cfg.CacheDir, &cfg.RuntimeDir} {
-		if *dir == "" {
-			*dir = t.TempDir()
+	f := testFolders(t)
+	for _, dir := range []struct {
+		dst  *string
+		from string
+	}{
+		{&cfg.Folders.Data, f.Data}, {&cfg.Folders.Cache, f.Cache}, {&cfg.Folders.Runtime, f.Runtime},
+	} {
+		if *dir.dst == "" {
+			*dir.dst = dir.from
 		}
+	}
+	if cfg.Folders.Layout == (layout.Layout{}) {
+		cfg.Folders.Layout = f.Layout
 	}
 	if cfg.cloudPlatforms == nil {
 		cfg.cloudPlatforms = []bash.CloudPlatform{}
@@ -269,31 +278,6 @@ func withDirs(t *testing.T, cfg Config) Config {
 		cfg.Keyring = oskeyringtest.New()
 	}
 	return cfg
-}
-
-// Each directory is required and absolute: a relative one would name another
-// file from each working directory, and the fence and a chat's paths compare
-// absolute paths.
-func TestNewRefusesAnEmptyOrRelativeDirectory(t *testing.T) {
-	for _, flag := range []string{"--data-dir", "--cache-dir", "--runtime-dir"} {
-		for _, dir := range []string{"", "relative"} {
-			t.Run(flag+"="+dir, func(t *testing.T) {
-				t.Chdir(t.TempDir())
-				cfg := withDirs(t, Config{})
-				switch flag {
-				case "--data-dir":
-					cfg.DataDir = dir
-				case "--cache-dir":
-					cfg.CacheDir = dir
-				case "--runtime-dir":
-					cfg.RuntimeDir = dir
-				}
-				_, err := New(t.Context(), cfg)
-				require.ErrorContains(t, err, flag)
-				assert.NoDirExists(t, "relative")
-			})
-		}
-	}
 }
 
 // writeKubeconfig writes a kubeconfig at path naming each context over one
@@ -335,6 +319,79 @@ func postGraphQL(srvURL, query string) (string, error) {
 	return string(raw), err
 }
 
+// firstFrame opens subscription on the app and returns the data of its first
+// frame: a state watch's value as it is now.
+func firstFrame(t *testing.T, srvURL, subscription string) string {
+	t.Helper()
+	frames, closeFrames, err := subscribe(srvURL, subscription)
+	require.NoError(t, err)
+	defer closeFrames()
+	return testutil.Recv(t, frames, "the first frame")
+}
+
+// clusterSnapshot is the cluster collection watch's snapshot, each cluster
+// selecting id and selection, answering its error for a condition that runs off
+// the test's goroutine.
+func clusterSnapshot(srvURL, selection string) ([]json.RawMessage, error) {
+	frames, closeFrames, err := subscribe(srvURL, `subscription { clusterCollectionWatch { type cluster { id `+selection+` } } }`)
+	if err != nil {
+		return nil, err
+	}
+	defer closeFrames()
+	var clusters []json.RawMessage
+	for data := range frames {
+		var frame struct {
+			Data struct {
+				Watch struct {
+					Type    string          `json:"type"`
+					Cluster json.RawMessage `json:"cluster"`
+				} `json:"clusterCollectionWatch"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(data), &frame); err != nil {
+			return nil, err
+		}
+		if frame.Data.Watch.Type == "Bookmark" {
+			return clusters, nil
+		}
+		clusters = append(clusters, frame.Data.Watch.Cluster)
+	}
+	return nil, errors.New("the watch ended before its Bookmark")
+}
+
+// subscribe opens subscription on the app and sends the data of each frame on
+// frames until stop is called.
+func subscribe(srvURL, subscription string) (frames <-chan string, stop func(), err error) {
+	body, _ := json.Marshal(map[string]string{"query": subscription})
+	req, err := http.NewRequest(http.MethodPost, srvURL+"/graphql", bytes.NewReader(body))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make(chan string)
+	done := make(chan struct{})
+	go func() {
+		defer close(out)
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(nil, 1<<20)
+		for sc.Scan() {
+			if data, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+				select {
+				case out <- data:
+				case <-done:
+					return
+				}
+			}
+		}
+	}()
+	return out, func() { close(done); _ = resp.Body.Close() }, nil
+}
+
 // startApp starts a and registers its stop.
 func startApp(t *testing.T, a *App) {
 	t.Helper()
@@ -351,7 +408,7 @@ func startApp(t *testing.T, a *App) {
 // one place the resolver's chat service is set, and an unwired one panics rather
 // than refusing. The id is well-formed, so the refusal is the lookup's.
 func TestAppServesTheChatSurface(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 	srv := httptest.NewServer(a)
@@ -369,7 +426,7 @@ func TestAppTearsDownADeletedCluster(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "kubeconfig")
 	writeKubeconfig(t, path, "context-A", "context-B")
-	a, err := New(t.Context(), withDirs(t, Config{KubeconfigPath: path, DataDir: dir, AddFake: true}))
+	a, err := New(t.Context(), withDirs(t, Config{KubeconfigPath: path, Folders: Folders{Data: dir}, AddFake: true}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 	startApp(t, a)
@@ -380,30 +437,31 @@ func TestAppTearsDownADeletedCluster(t *testing.T) {
 	// pass sit between a write and its effect.
 	const converge = 10 * time.Second
 	clusterFor := func(contextName string) (id string, present bool, ok bool) {
-		var resp struct {
-			Data struct {
-				Clusters []struct {
-					ID   string `json:"id"`
-					Spec struct {
-						Source struct {
-							Kubeconfig *struct {
-								Context string `json:"context"`
-							} `json:"kubeconfig"`
-						} `json:"source"`
-					} `json:"spec"`
-					Status struct {
-						Source struct {
-							Kubeconfig *struct {
-								IsPresent bool `json:"isPresent"`
-							} `json:"kubeconfig"`
-						} `json:"source"`
-					} `json:"status"`
-				} `json:"clusters"`
-			} `json:"data"`
+		clusters, err := clusterSnapshot(srv.URL, `spec { source { kubeconfig { context } } } status { source { kubeconfig { isPresent } } }`)
+		if err != nil {
+			return "", false, false
 		}
-		raw := graphql(t, srv.URL, `{ clusters { id spec { source { kubeconfig { context } } } status { source { kubeconfig { isPresent } } } } }`)
-		require.NoError(t, json.Unmarshal([]byte(raw), &resp), raw)
-		for _, c := range resp.Data.Clusters {
+		for _, raw := range clusters {
+			var c struct {
+				ID   string `json:"id"`
+				Spec struct {
+					Source struct {
+						Kubeconfig *struct {
+							Context string `json:"context"`
+						} `json:"kubeconfig"`
+					} `json:"source"`
+				} `json:"spec"`
+				Status struct {
+					Source struct {
+						Kubeconfig *struct {
+							IsPresent bool `json:"isPresent"`
+						} `json:"kubeconfig"`
+					} `json:"source"`
+				} `json:"status"`
+			}
+			if json.Unmarshal(raw, &c) != nil {
+				return "", false, false
+			}
 			if c.Spec.Source.Kubeconfig != nil && c.Spec.Source.Kubeconfig.Context == contextName {
 				observed := c.Status.Source.Kubeconfig
 				return c.ID, observed != nil && observed.IsPresent, true
@@ -462,7 +520,7 @@ func TestAppTearsDownADeletedCluster(t *testing.T) {
 // pause — and the guards in cluster are the only thing that would stand between the
 // reordering and that.
 func TestAppStartsKubeconfigBeforeTheClusterService(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -472,7 +530,7 @@ func TestAppStartsKubeconfigBeforeTheClusterService(t *testing.T) {
 // The logs service owns the log files and is built over the cluster service, so it
 // closes first; the cache pass still removes a cache's file through it after that.
 func TestAppAddsTheLogsServiceAfterTheClusterService(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -482,7 +540,7 @@ func TestAppAddsTheLogsServiceAfterTheClusterService(t *testing.T) {
 // The Kstack Cloud connector holds app.db's statements and a revocation's goroutine,
 // so it is a part that closes before app.db does.
 func TestAppClosesTheKstackCloudConnectorBeforeAppDB(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -492,7 +550,7 @@ func TestAppClosesTheKstackCloudConnectorBeforeAppDB(t *testing.T) {
 // The chat service is a part like the others: built by New, started and stopped
 // with the app.
 func TestAppStartsAndStopsWithTheChatService(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -506,7 +564,7 @@ func TestAppStartsAndStopsWithTheChatService(t *testing.T) {
 // The memory service starts before the chat service and so stops after it: a
 // turn reads the index and saves through it until the chat service has stopped.
 func TestTheMemoryServiceOutlivesTheChatService(t *testing.T) {
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -539,7 +597,7 @@ func partIndex(t *testing.T, a *App, name string) int {
 }
 
 // With no OAuth config (the standalone/test default), the account surface is
-// wired through composition but degraded: the authState query answers signed-out
+// wired through composition but degraded: the auth state watch answers signed-out
 // instead of panicking. This is also the canary that the composed App is a
 // working http.Handler with the GraphQL surface wired through composition.
 func TestAppAuthStateDegradesSignedOut(t *testing.T) {
@@ -547,13 +605,9 @@ func TestAppAuthStateDegradesSignedOut(t *testing.T) {
 	ts := httptest.NewServer(a)
 	defer ts.Close()
 
-	resp, err := http.Post(ts.URL+"/graphql", "application/json",
-		strings.NewReader(`{"query":"{ authState { authenticated identity { sub } } }"}`))
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	assert.Contains(t, string(raw), `"identity":null`)
-	assert.Contains(t, string(raw), `"authenticated":false`)
+	frame := firstFrame(t, ts.URL, `subscription { authStateWatch { authenticated identity { sub } } }`)
+	assert.Contains(t, frame, `"identity":null`)
+	assert.Contains(t, frame, `"authenticated":false`)
 }
 
 // TestAppShutdownEndsBothTransports pins main's shutdown order: with a live SSE
@@ -607,7 +661,7 @@ func TestAppRejectsAnUnusableDataDir(t *testing.T) {
 	notADir := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
 
-	_, err := New(t.Context(), withDirs(t, Config{DataDir: notADir}))
+	_, err := New(t.Context(), withDirs(t, Config{Folders: Folders{Data: notADir}}))
 	require.Error(t, err)
 }
 
@@ -629,22 +683,22 @@ func TestASecondAppOnTheDataDirectoryIsRefused(t *testing.T) {
 	assert.Equal(t, 0, partIndex(t, first, "data directory lock"))
 
 	second := cfg
-	second.CacheDir, second.RuntimeDir = t.TempDir(), t.TempDir()
+	second.Folders.Cache, second.Folders.Runtime = t.TempDir(), t.TempDir()
 	_, err = New(t.Context(), second)
-	require.EqualError(t, err, "another Kstack is using "+cfg.DataDir)
+	require.EqualError(t, err, "another Kstack is using "+cfg.Folders.Data)
 
 	require.NoError(t, first.Close())
-	requireUnlocked(t, cfg.DataDir)
+	requireUnlocked(t, cfg.Folders.Data)
 }
 
 // A lock file that cannot be opened stops the build before app.db opens.
 func TestALockFileThatCannotBeOpenedFailsNew(t *testing.T) {
 	cfg := withDirs(t, Config{})
-	require.NoError(t, os.Mkdir(filepath.Join(cfg.DataDir, "sidecar.lock"), 0o700))
+	require.NoError(t, os.Mkdir(filepath.Join(cfg.Folders.Data, "sidecar.lock"), 0o700))
 
 	_, err := New(t.Context(), cfg)
 	require.ErrorContains(t, err, "lock the data directory")
-	assert.NoFileExists(t, filepath.Join(cfg.DataDir, "app.db"))
+	assert.NoFileExists(t, filepath.Join(cfg.Folders.Data, "app.db"))
 }
 
 // The app opens app.db once, right after the lock in parts, so the reverse close
@@ -652,7 +706,7 @@ func TestALockFileThatCannotBeOpenedFailsNew(t *testing.T) {
 // when its last connection closes, so the sibling's absence shows the file was released.
 func TestAppOwnsTheDatabase(t *testing.T) {
 	dir := t.TempDir()
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: dir}))
+	a, err := New(t.Context(), withDirs(t, Config{Folders: Folders{Data: dir}}))
 	require.NoError(t, err)
 	assert.Equal(t, 1, partIndex(t, a, "app.db"))
 
@@ -662,16 +716,16 @@ func TestAppOwnsTheDatabase(t *testing.T) {
 	assert.NoFileExists(t, wal)
 }
 
-// A directory a service cannot make fails the build and closes app.db: the
-// chats' for the chat service.
-func TestAppClosesTheDatabaseWhenADirectoryFails(t *testing.T) {
+// A subfolder that cannot be made fails the build before any service opens a
+// file, and releases the lock.
+func TestASubfolderThatCannotBeMadeFailsBeforeAnyService(t *testing.T) {
 	cfg := withDirs(t, Config{})
-	require.NoError(t, os.WriteFile(filepath.Join(cfg.DataDir, "chats"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(cfg.Folders.Data, "chats"), nil, 0o600))
 
 	_, err := New(t.Context(), cfg)
-	require.ErrorContains(t, err, "open the chats' directory")
-	assert.NoFileExists(t, filepath.Join(cfg.DataDir, "app.db-wal"))
-	requireUnlocked(t, cfg.DataDir)
+	require.ErrorContains(t, err, "chats is not a folder")
+	assert.NoFileExists(t, filepath.Join(cfg.Folders.Data, "app.db"))
+	requireUnlocked(t, cfg.Folders.Data)
 }
 
 // A constructor failing after the open closes the file. A service's statements fail
@@ -687,7 +741,7 @@ func TestAppClosesTheDatabaseWhenAConstructorFails(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, db.Close())
 
-			_, err = New(t.Context(), withDirs(t, Config{DataDir: dir}))
+			_, err = New(t.Context(), withDirs(t, Config{Folders: Folders{Data: dir}}))
 			require.ErrorContains(t, err, table)
 			assert.NoFileExists(t, path+"-wal")
 		})
@@ -700,19 +754,6 @@ func TestAFaultSpecTheBuildCannotHonourFailsNew(t *testing.T) {
 	_, err := New(t.Context(), withDirs(t, Config{Faults: "get pods=teapot"}))
 
 	require.ErrorContains(t, err, "KSTACK_FAULTS: ")
-}
-
-// A sandbox file that is not a JSON object fails New naming it, before app.db
-// opens.
-func TestABadSettingsFileFailsNew(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "settings.json")
-	require.NoError(t, os.WriteFile(file, []byte("{"), 0o600))
-
-	_, err := New(t.Context(), withDirs(t, Config{DataDir: dir}))
-	require.ErrorContains(t, err, file)
-	assert.NoFileExists(t, filepath.Join(dir, "app.db"))
-	requireUnlocked(t, dir)
 }
 
 // The catalog is the config's: each provider at the base URL a debug build
@@ -737,16 +778,16 @@ func TestTheFakeIsListedOnlyWhenAsked(t *testing.T) {
 	// The models are the catalogs flattened, so the providers are read off them in
 	// order, each named once however many models it lists.
 	providers := func(addFake bool) []string {
-		a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir(), LLMKeys: map[string]string{"anthropic": "sk-ant-test"}, AddFake: addFake}))
+		a, err := New(t.Context(), withDirs(t, Config{LLMKeys: map[string]string{"anthropic": "sk-ant-test"}, AddFake: addFake}))
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, a.Close()) })
 		ts := serveApp(t, a)
 		var body struct {
 			Data struct {
-				Models []struct{ Provider struct{ ID string } }
+				Models []struct{ Provider struct{ ID string } } `json:"modelsStateWatch"`
 			}
 		}
-		require.NoError(t, json.Unmarshal([]byte(graphql(t, ts.URL, `{ models { provider { id } } }`)), &body))
+		require.NoError(t, json.Unmarshal([]byte(firstFrame(t, ts.URL, `subscription { modelsStateWatch { provider { id } } }`)), &body))
 		var ids []string
 		for _, m := range body.Data.Models {
 			if len(ids) == 0 || ids[len(ids)-1] != m.Provider.ID {
@@ -762,38 +803,53 @@ func TestTheFakeIsListedOnlyWhenAsked(t *testing.T) {
 
 // Sandboxed Bash is offered where a shell was found and the probe found a
 // sandbox; the reason is the probe's, or that there is no shell.
-func TestTheSandboxStatusIsTheShellAndTheProbe(t *testing.T) {
-	found := sandbox.Status{Available: true, Reason: "bwrap at /usr/bin/bwrap"}
-	missing := sandbox.Status{Reason: "bwrap was not found"}
+func TestTheSandboxStateIsTheShellAndTheProbe(t *testing.T) {
+	found := sandbox.State{Available: true, Reason: "bwrap at /usr/bin/bwrap"}
+	missing := sandbox.State{Reason: "bwrap was not found"}
 
-	assert.Equal(t, sandbox.Status{Available: true, Reason: "bwrap at /usr/bin/bwrap"}, sandboxStatusOf(true, found))
-	assert.Equal(t, sandbox.Status{Reason: "bwrap was not found"}, sandboxStatusOf(true, missing))
-	assert.Equal(t, sandbox.Status{Reason: "no shell was found"}, sandboxStatusOf(false, found))
+	assert.Equal(t, sandbox.State{Available: true, Reason: "bwrap at /usr/bin/bwrap"}, sandboxStateOf(true, found))
+	assert.Equal(t, sandbox.State{Reason: "bwrap was not found"}, sandboxStateOf(true, missing))
+	assert.Equal(t, sandbox.State{Reason: "no shell was found"}, sandboxStateOf(false, found))
 }
 
 // A sandbox with no shell confines no command, so it offers no network either.
 func TestNoShellOffersNoNetwork(t *testing.T) {
-	found := sandbox.Status{Available: true, Reason: "bwrap at /usr/bin/bwrap", NetworkAvailable: true}
+	found := sandbox.State{Available: true, Reason: "bwrap at /usr/bin/bwrap", NetworkAvailable: true}
 
-	assert.Equal(t, found, sandboxStatusOf(true, found))
-	got := sandboxStatusOf(false, found)
+	assert.Equal(t, found, sandboxStateOf(true, found))
+	got := sandboxStateOf(false, found)
 	assert.False(t, got.NetworkAvailable)
 	assert.Empty(t, got.NetworkReason)
 }
 
-// On a machine with no sandbox the service syncs nothing and keeps no fault,
-// and a sync that fails at Start is a warning, not a startup error.
+// On a machine with no sandbox the service stores no shell PATH and keeps no
+// fault, and a write that fails at Start is a warning, not a startup error.
 func TestASecurityServiceWithNoSandboxSyncsNothing(t *testing.T) {
-	store, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	store, err := settings.Open(appdbtest.Open(t))
 	require.NoError(t, err)
-	svc := newSettingsService(store, nil, nil, sandbox.Status{}, nil, "timeout", "")
+	svc := newSettingsService(store, nil, nil, sandbox.State{}, bash.Paths{}, "timeout")
 	assert.Empty(t, svc.PathFault())
-	assert.False(t, svc.Get().RunPath().Resolved)
 
 	log := testutil.CaptureLogs(t)
-	assert.False(t, syncPath(t.Context(), svc, []string{t.TempDir()}), "nothing changed")
-	assert.Contains(t, log.String(), "PATH not synced")
-	assert.Empty(t, store.Get().Sandbox.Path)
+	assert.False(t, setShellPath(t.Context(), svc, []string{t.TempDir()}), "nothing changed")
+	assert.Contains(t, log.String(), "shell PATH not stored")
+}
+
+// A probe after a read of the shell probes the registered executables as
+// read; a read that fails starts no probe, the curated executables' included,
+// and is a warning.
+func TestAProbeAfterAShellReadReadsTheRegisteredExecutables(t *testing.T) {
+	k9s := []settings.Executable{{Name: "k9s", Invocation: "k9s version"}}
+	var started [][]settings.Executable
+	start := func(registered []settings.Executable) { started = append(started, registered) }
+
+	probeExecutables(t.Context(), func(context.Context) ([]settings.Executable, error) { return k9s, nil }, start)
+	assert.Equal(t, [][]settings.Executable{k9s}, started)
+
+	log := testutil.CaptureLogs(t)
+	probeExecutables(t.Context(), func(context.Context) ([]settings.Executable, error) { return nil, errors.New("boom") }, start)
+	assert.Len(t, started, 1, "no probe started")
+	assert.Contains(t, log.String(), "executables not read")
 }
 
 // A folder under internal/ is a layer: an import between two folders points

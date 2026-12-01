@@ -30,7 +30,7 @@ const rules = [{ id: 'r1', line: 'Allow cluster writes in dev / web' }];
 
 beforeEach(() => {
   vi.clearAllMocks();
-  useQueryMock.mockImplementation(() => [{ data: { chatGrants: rules } }, reexecute]);
+  useQueryMock.mockImplementation(() => [{ data: { chatPermissionRulesGet: rules } }, reexecute]);
   useMutationMock.mockImplementation(() => [{}, removeMock]);
 });
 
@@ -64,7 +64,7 @@ describe('useChatGrants', () => {
     expect(removeMock).toHaveBeenCalledWith({ chatID: 'c1', id: 'r1' });
     expect(result.current.removing).toBe('r1');
 
-    await act(async () => answer({ data: { chatGrantRemove: [] } }));
+    await act(async () => answer({ data: { chatPermissionRuleRemove: [] } }));
     expect(result.current.removing).toBeNull();
     expect(reexecute).toHaveBeenCalledWith({ requestPolicy: 'network-only' });
   });

@@ -15,9 +15,6 @@
 package app
 
 import (
-	"errors"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 
@@ -34,7 +31,6 @@ import (
 //	<data>/                                what a user would lose
 //	  sidecar.lock                         app: held while a sidecar runs; never deleted
 //	  app.db                               app
-//	  settings.json                        app: the user's settings
 //	  beehive.db                           cluster
 //	  chats/<chat id>/                     chat: results/, tasks/, workspace/
 //	  monitor/<cluster id>/                chat: a monitor's results/, workspace/, toolhome/
@@ -44,72 +40,50 @@ import (
 //	  kubectl/<cluster id>/<server>/       bash: the kubectl cache
 //	  tmp/<pid>-*/, tmp/<pid>.lock         bash: a sandboxed run's TMPDIR, the sidecar's lock
 //	<runtime>/                             what lives for a session
-//	  kstack-sidecar-<host pid>-<n>.sock   the host
+//	  kstack-sidecar-<host pid>-<n>.sock   the host; one a killed sidecar left is swept at start
 //	  shell/                               bash: the snapshot, and Windows' scripts
 //	  runs/<pid>-*/, runs/<pid>.lock       bash: a run's kubeconfig and socket, the lock
 //
-// A subfolder above that is a symlink or a Windows junction at start joins
-// the fence (pathsOf).
+// Each subfolder above that a service keeps its files in is made at start,
+// and must be a folder, not a link (makeSubfolders).
 type paths struct {
-	LockFile     string
-	AppDBFile    string
-	SettingsFile string
-	ChatsDir     string
-	MonitorDir   string
-	LogsDir      string
-	Cluster      cluster.Paths
-	Bash         bash.Paths
+	LockFile   string
+	AppDBFile  string
+	ChatsDir   string
+	MonitorDir string
+	LogsDir    string
+	Cluster    cluster.Paths
+	Bash       bash.Paths
 }
 
 func pathsOf(cfg Config) paths {
-	data, cache, runtime := cfg.DataDir, cfg.CacheDir, cfg.RuntimeDir
+	data, cache, runtime := cfg.Folders.Data, cfg.Folders.Cache, cfg.Folders.Runtime
 	kstack := []string{data, cache, runtime}
-	// The log directory sits outside the three on macOS, the config directory
-	// on Linux and Windows, and the state directory on Linux. Only an exact
-	// duplicate (macOS's config directory, the data directory) is dropped: one
-	// nested in another by name can resolve elsewhere through a link, and the
-	// fences resolve each path themselves.
-	for _, dir := range []string{cfg.LogDir, cfg.ConfigDir, cfg.StateDir} {
-		if dir != "" && !slices.Contains(kstack, dir) {
+	// Every folder the layout names is fenced too: the host's config, state
+	// and logs, and the app folders that hold the kinds on macOS and Windows.
+	for _, dir := range cfg.Folders.Layout.Dirs() {
+		if !slices.Contains(kstack, dir) {
 			kstack = append(kstack, dir)
 		}
 	}
-	// A subfolder that is a link holds Kstack's files where it leads, outside
-	// the directories above, so it is fenced too: the fences resolve each path
-	// they are given, so a link retargeted while Kstack runs is fenced where it
-	// leads now, and its former target is not. A link made while Kstack runs is
-	// not seen. A subfolder that cannot be read may be a link, so it is fenced.
-	var linked []string
-	sub := func(root, name string) string {
-		dir := filepath.Join(root, name)
-		info, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			return dir
-		}
-		// A Windows junction is ModeIrregular, not ModeSymlink.
-		if err != nil || info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
-			linked = append(linked, dir)
-		}
-		return dir
-	}
 	p := paths{
-		LockFile:     filepath.Join(data, "sidecar.lock"),
-		AppDBFile:    filepath.Join(data, "app.db"),
-		SettingsFile: filepath.Join(data, "settings.json"),
-		ChatsDir:     sub(data, "chats"),
-		MonitorDir:   sub(data, "monitor"),
-		LogsDir:      sub(cache, "logs"),
+		LockFile:   filepath.Join(data, "sidecar.lock"),
+		AppDBFile:  filepath.Join(data, "app.db"),
+		ChatsDir:   filepath.Join(data, "chats"),
+		MonitorDir: filepath.Join(data, "monitor"),
+		LogsDir:    filepath.Join(cache, "logs"),
 		Cluster: cluster.Paths{
 			BeehiveDBFile: filepath.Join(data, "beehive.db"),
-			KubestoreDir:  sub(cache, "kube"),
+			KubestoreDir:  filepath.Join(cache, "kube"),
 		},
 		Bash: bash.Paths{
-			ShellDir:   sub(runtime, "shell"),
-			RunsDir:    sub(runtime, "runs"),
-			TmpDir:     sub(cache, "tmp"),
-			KubectlDir: sub(cache, "kubectl"),
+			ShellDir:   filepath.Join(runtime, "shell"),
+			RunsDir:    filepath.Join(runtime, "runs"),
+			TmpDir:     filepath.Join(cache, "tmp"),
+			KubectlDir: filepath.Join(cache, "kubectl"),
 		},
 	}
-	p.Bash.DeniedDirs = slices.Concat(kstack, linked)
+	p.Bash.DeniedDirs = kstack
+	p.Bash.Links = cfg.Folders.Links
 	return p
 }

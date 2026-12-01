@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -31,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
 )
 
@@ -61,7 +63,7 @@ func TestRunServesUntilStdinCloses(t *testing.T) {
 	stdin, hostEnd := net.Pipe() // hostEnd.Close() is the host exiting
 	out := &syncBuffer{}
 
-	cfg := runArgs(t, "--socket", sock, "--cache-dir", t.TempDir(), "--runtime-dir", t.TempDir(), "--data-dir", t.TempDir(), "--kubeconfig", filepath.Join(t.TempDir(), "none"))
+	cfg := runArgs(t, "--socket", sock, "--runtime-dir", t.TempDir(), "--kubeconfig", filepath.Join(t.TempDir(), "none"))
 
 	var code int
 	var done sync.WaitGroup
@@ -152,7 +154,7 @@ func runSidecar(t *testing.T, ctx context.Context, cfg config) (*http.Client, fu
 // sidecar down cleanly, the way stdin's EOF does.
 func TestRunShutsDownWhenItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	cfg := runArgs(t, "--socket", socketPath(t), "--cache-dir", t.TempDir(), "--runtime-dir", t.TempDir(), "--data-dir", t.TempDir(), "--kubeconfig", filepath.Join(t.TempDir(), "none"))
+	cfg := runArgs(t, "--socket", socketPath(t), "--runtime-dir", t.TempDir(), "--kubeconfig", filepath.Join(t.TempDir(), "none"))
 	_, end := runSidecar(t, ctx, cfg)
 
 	cancel()
@@ -166,7 +168,7 @@ func TestRunShutsDownWhenItsContextEnds(t *testing.T) {
 func TestRunExitsCleanlyWhenItsContextEndsDuringStartup(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	cfg := runArgs(t, "--socket", socketPath(t), "--cache-dir", t.TempDir(), "--runtime-dir", t.TempDir(), "--data-dir", t.TempDir(), "--kubeconfig", filepath.Join(t.TempDir(), "none"))
+	cfg := runArgs(t, "--socket", socketPath(t), "--runtime-dir", t.TempDir(), "--kubeconfig", filepath.Join(t.TempDir(), "none"))
 	out := &syncBuffer{}
 
 	code := run(ctx, cfg, strings.NewReader(""), out)
@@ -179,10 +181,18 @@ func TestRunExitsCleanlyWhenItsContextEndsDuringStartup(t *testing.T) {
 // reads childEnv) and answers its exit code and what it wrote.
 func runMain(t *testing.T, args ...string) (int, string) {
 	t.Helper()
+	return runMainAt(t, t.TempDir(), args...)
+}
+
+// runMainAt is runMain with home as HOME, the root of every folder the run
+// places: the XDG variables are cleared, so none names a folder outside it.
+func runMainAt(t *testing.T, home string, args ...string) (int, string) {
+	t.Helper()
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), childEnv+"=main")
+	cmd.Env = append(os.Environ(), childEnv+"=main", "HOME="+home,
+		"XDG_CONFIG_HOME=", "XDG_DATA_HOME=", "XDG_CACHE_HOME=", "XDG_STATE_HOME=")
 	out, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	require.ErrorAs(t, err, &exit, "%s", out)
@@ -204,17 +214,98 @@ func TestMainExitsTwoOnABadFlag(t *testing.T) {
 	assert.Contains(t, out, "no-such-flag")
 }
 
-// A log file that cannot be opened leaves stderr as the log, which says so, and
-// the run's own exit code is main's.
-func TestMainLogsToStderrWhenTheLogFileCannotOpen(t *testing.T) {
-	notADir := filepath.Join(t.TempDir(), "file")
-	require.NoError(t, os.WriteFile(notADir, nil, 0o600))
-	logFile := filepath.Join(notADir, "sidecar.log")
+// -h prints the usage and exits 0, with no FATAL for a host to show.
+func TestMainExitsZeroOnHelp(t *testing.T) {
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.Command(exe, "-h")
+	cmd.Env = append(os.Environ(), childEnv+"=main", "HOME="+t.TempDir())
+	out, err := cmd.CombinedOutput()
 
-	code, out := runMain(t, "--socket", unbindableEndpoint(t), "--log-file", logFile,
-		"--cache-dir", t.TempDir(), "--runtime-dir", t.TempDir(), "--data-dir", t.TempDir())
+	require.NoError(t, err, "%s", out)
+	assert.Contains(t, string(out), "-runtime-dir")
+	assert.NotContains(t, string(out), "FATAL")
+}
+
+// A sidecar with no host still logs to a file: it makes the layout's log
+// folder owner-only and writes sidecar.log there.
+func TestMainMakesTheLogFolderAndLogsThere(t *testing.T) {
+	home := t.TempDir()
+	logs := layoutOver(env{"HOME": home}, debugBuild).Logs
+
+	code, out := runMainAt(t, home, "--socket", unbindableEndpoint(t), "--runtime-dir", t.TempDir())
+
+	assert.Equal(t, 1, code, out)
+	info, err := os.Stat(logs)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	b, err := os.ReadFile(filepath.Join(logs, "sidecar.log"))
+	require.NoError(t, err)
+	assert.Contains(t, string(b), "listen", "the run's error reached the file")
+}
+
+// The host's build profile, not the sidecar's, picks the leaf.
+func TestMainTakesTheFoldersOfTheProfileItIsPassed(t *testing.T) {
+	home := t.TempDir()
+	for _, dev := range []bool{true, false} {
+		logs := layoutOver(env{"HOME": home}, dev).Logs
+		runMainAt(t, home, "--socket", unbindableEndpoint(t), "--runtime-dir", t.TempDir(), fmt.Sprintf("--dev=%t", dev))
+		assert.FileExists(t, filepath.Join(logs, "sidecar.log"), "dev=%t", dev)
+	}
+}
+
+// A root the sidecar cannot place folders on stops it before anything is
+// written, and the reason reaches the host's start screen as FATAL.
+func TestMainSendsARootItCannotUseAsFatal(t *testing.T) {
+	code, out := runMainAt(t, "home/x", "--runtime-dir", t.TempDir())
+
+	assert.Equal(t, 2, code, out)
+	assert.Contains(t, out, `FATAL HOME is "home/x", not an absolute path`)
+}
+
+// A folder the sidecar cannot resolve stops it before the log opens, and the
+// reason reaches the host's start screen as FATAL.
+func TestMainSendsAFolderItCannotResolveAsFatal(t *testing.T) {
+	code, out := runMainAt(t, t.TempDir())
+
+	assert.Equal(t, 2, code, out)
+	assert.Contains(t, out, `FATAL the runtime directory must be an absolute path, not ""`)
+}
+
+// A log file that cannot be opened leaves stderr as the log, which says so, and
+// the run's own exit code is main's. A file where the log folder goes is no
+// log folder.
+func TestMainLogsToStderrWhenTheLogFileCannotOpen(t *testing.T) {
+	home := t.TempDir()
+	logs := layoutOver(env{"HOME": home}, debugBuild).Logs
+	require.NoError(t, os.MkdirAll(filepath.Dir(logs), 0o700))
+	require.NoError(t, os.WriteFile(logs, nil, 0o600))
+
+	code, out := runMainAt(t, home, "--socket", unbindableEndpoint(t),
+		"--runtime-dir", t.TempDir())
 
 	assert.Equal(t, 1, code, out)
 	assert.Contains(t, out, "no log file; logging to stderr only")
 	assert.Contains(t, out, "listen", "the run's error reaches stderr too")
+}
+
+// The host names its socket as it names the runtime folder, through any link
+// above it; SweepStale lists the resolved folder, so the sidecar's own socket
+// is named there too, and only when it sits in that folder.
+func TestOwnSocketIsNamedInTheResolvedRuntimeFolder(t *testing.T) {
+	root, err := realpath.Canonical([]string{t.TempDir()})
+	require.NoError(t, err)
+	target := filepath.Join(root[0], "private", "var")
+	require.NoError(t, os.MkdirAll(target, 0o700))
+	linked := filepath.Join(root[0], "var")
+	require.NoError(t, os.Symlink(target, linked))
+	runtime := filepath.Join(linked, "kstack-501")
+	sock := filepath.Join(runtime, "kstack-sidecar-1-1.sock")
+
+	cfg := runArgs(t, "--socket", sock, "--runtime-dir", runtime)
+	assert.Equal(t, filepath.Join(target, "kstack-501", "kstack-sidecar-1-1.sock"), ownSocket(cfg))
+
+	elsewhere := filepath.Join(t.TempDir(), "s.sock")
+	cfg.Socket = elsewhere
+	assert.Equal(t, elsewhere, ownSocket(cfg))
 }

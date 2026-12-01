@@ -36,6 +36,8 @@ import (
 
 	"github.com/kstackhq/kstack/sidecar/internal/agent/catalog"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/oskeyring/oskeyringtest"
+	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
+	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
 	"github.com/kstackhq/kstack/sidecar/internal/services/providercredentials"
 )
 
@@ -48,7 +50,11 @@ func TestMain(m *testing.M) {
 	case "main":
 		main()
 	case "scrub":
-		os.Exit(scrubChild())
+		testutil.ExitHelper(scrubChild())
+	}
+	// run's sandbox probe starts this binary as sandbox-init and sandbox-shell.
+	if code, ok := sandbox.Main(os.Args); ok {
+		testutil.ExitHelper(code)
 	}
 	os.Exit(m.Run())
 }
@@ -72,8 +78,10 @@ func scrubChild() int {
 	}
 	defer keys.Close()
 	<-keys.Restored()
+	states, stop := keys.WatchCredentialsState()
+	defer stop()
 	var ids []string
-	for _, st := range keys.States() {
+	for _, st := range <-states {
 		if st.Source == providercredentials.SourceEnvironmentKey {
 			ids = append(ids, st.ID)
 		}
@@ -90,8 +98,8 @@ const fakeKey = "sk-ant-test-0123456789abcdef"
 func TestTheReexecKeepsTheKeyOutOfTheLaunchStrings(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	cmd := exec.Command(exe, "--socket", "/nowhere", "--data-dir", t.TempDir())
-	cmd.Env = append(os.Environ(), childEnv+"=scrub", "ANTHROPIC_API_KEY="+fakeKey)
+	cmd := exec.Command(exe, "--socket", "/nowhere")
+	cmd.Env = append(os.Environ(), childEnv+"=scrub", "ANTHROPIC_API_KEY="+fakeKey, "HOME="+t.TempDir())
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	stdout, err := cmd.StdoutPipe()

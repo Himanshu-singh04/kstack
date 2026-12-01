@@ -36,18 +36,19 @@ type Resolver struct {
 	// ChatSvc backs the chat mutations and watches. (Named ChatSvc, like ClusterSvc,
 	// to stay clear of the generated resolver methods named after the schema's types.)
 	ChatSvc chat.Service
-	// MemorySvc backs the memory popover's watch and writes.
+	// MemorySvc backs memory's watch and writes.
 	MemorySvc memory.Service
-	// LLMSvc answers the models query, every provider's catalog in picker order, and
+	// LLMSvc answers the models state watch, every provider's catalog in picker order, and
 	// labels a message's provider.
 	LLMSvc *llm.Service
-	// SandboxStatus answers the sandbox query: whether this machine offers
+	// SandboxState answers sandboxStateGet: whether this machine offers
 	// sandboxed Bash.
-	SandboxStatus sandbox.Status
-	// Auth is the Kstack Cloud connector, which backs the authState query and watch and
+	SandboxState sandbox.State
+	// Auth is the Kstack Cloud connector, which backs the auth state watch and
 	// the login and logout mutations: *kstackcloud.Service, or a test's fake.
 	Auth AuthConnector
-	// Settings is the user's settings file, and the frozen PATH kept in it.
+	// Settings is the user's settings, the approval modes and always grants
+	// among them, and the frozen PATH.
 	Settings *settings.Service
 	// EnvVars is the user's variables for their commands.
 	EnvVars *envvars.Service
@@ -59,7 +60,7 @@ type Resolver struct {
 	// Console runs the Sandbox console's commands: the Bash tool, nil where
 	// there is no shell.
 	Console SandboxConsole
-	// Logs pages and follows a scope's lines.
+	// Logs pages and tails a scope's lines.
 	Logs LogsService
 	// CloudTargets are the cloud platforms this build has, in the order
 	// Settings lists them: the only ones whose switch the wire reads or writes.
@@ -86,24 +87,21 @@ type Resolver struct {
 // ProviderCredentialStore is every provider's keys as the wire drives them. No
 // method returns a key.
 type ProviderCredentialStore interface {
-	States() []providercredentials.State
-	Subscribe() (<-chan []providercredentials.State, func())
+	WatchCredentialsState() (<-chan []providercredentials.State, func())
 	Save(id, key string) error
 	Delete(id string) error
 }
 
 // AuthConnector is the Kstack Cloud connector as the wire drives it.
 type AuthConnector interface {
-	State() connectors.State
-	Subscribe() (<-chan connectors.State, func())
+	WatchState() (<-chan connectors.State, func())
 	Connect(ctx context.Context) error
 	Disconnect(ctx context.Context) error
 }
 
 // ChatGPTConnector is the ChatGPT connector as the wire drives it.
 type ChatGPTConnector interface {
-	State() connectors.State
-	Subscribe() (<-chan connectors.State, func())
+	WatchState() (<-chan connectors.State, func())
 	Connect(ctx context.Context, fresh bool) error
 	Cancel()
 	Disconnect(ctx context.Context) error
@@ -111,8 +109,7 @@ type ChatGPTConnector interface {
 
 // OpenRouterConnector is the OpenRouter connector as the wire drives it.
 type OpenRouterConnector interface {
-	State() connectors.State
-	Subscribe() (<-chan connectors.State, func())
+	WatchState() (<-chan connectors.State, func())
 	Connect(ctx context.Context) error
 	Cancel()
 	Disconnect() error
@@ -120,8 +117,7 @@ type OpenRouterConnector interface {
 
 // AWSConnector is the AWS connector as the wire drives it.
 type AWSConnector interface {
-	State() connectors.State
-	Subscribe() (<-chan connectors.State, func())
+	WatchState() (<-chan connectors.State, func())
 	Connect(ctx context.Context) error
 	Cancel()
 	Disconnect() error
@@ -129,8 +125,7 @@ type AWSConnector interface {
 
 // GitHubConnector is the GitHub connector as the wire drives it.
 type GitHubConnector interface {
-	State() connectors.State
-	Subscribe() (<-chan connectors.State, func())
+	WatchState() (<-chan connectors.State, func())
 	Connect(ctx context.Context) error
 	Cancel()
 	Disconnect() error
@@ -138,8 +133,7 @@ type GitHubConnector interface {
 
 // GoogleConnector is the Google connector as the wire drives it.
 type GoogleConnector interface {
-	State() connectors.State
-	Subscribe() (<-chan connectors.State, func())
+	WatchState() (<-chan connectors.State, func())
 	Connect(ctx context.Context, fresh bool) error
 	Cancel()
 	Disconnect(ctx context.Context) error
@@ -147,19 +141,20 @@ type GoogleConnector interface {
 	Project() string
 }
 
-// LogsService pages and follows a scope's lines: *logs.Service, or a test's fake.
+// LogsService pages and tails a scope's lines: *logs.Service, or a test's fake.
 type LogsService interface {
 	Fetch(ctx context.Context, id cluster.ClusterID, q logs.FetchRequest) (logs.FetchResponse, error)
-	Follow(ctx context.Context, id cluster.ClusterID, q logs.FollowRequest) (logs.FollowResponse, error)
+	TailFromCursor(ctx context.Context, id cluster.ClusterID, q logs.TailRequest) (logs.TailResponse, error)
 }
 
 // ExecutableProber is the executable probe: *bash.Tool, or a test's fake. StartProbe
-// and Report take the user's registered executables, the curated ones first, and
-// WatchProbe says when a probe starts and ends.
+// and Report take the user's registered executables and list the curated ones
+// first; a registered one the shape check refuses is listed and never probed.
+// WatchProbeState says when a probe starts and ends.
 type ExecutableProber interface {
 	StartProbe(registered []settings.Executable)
 	Report(registered []settings.Executable) []bash.ExecutableReport
-	WatchProbe() *watch.Receiver[bash.ProbeState]
+	WatchProbeState() *watch.Receiver[bash.ProbeState]
 }
 
 // SandboxConsole is the Sandbox console: *bash.Tool, or a test's fake.
@@ -167,17 +162,12 @@ type ExecutableProber interface {
 type SandboxConsole interface {
 	StartConsoleCommand(req bash.ConsoleRequest) (int, error)
 	StopConsoleCommand(number int)
-	WatchConsole() *watch.Receiver[*bash.ConsoleRun]
+	WatchConsoleState() *watch.Receiver[*bash.ConsoleRun]
 }
 
 // probes reports whether this machine probes executables: a sandbox and a shell.
 func (r *Resolver) probes() bool {
-	return r.SandboxStatus.Available && r.Executables != nil
-}
-
-// registeredExecutables is the user's registered executables, as stored.
-func (r *Resolver) registeredExecutables() []settings.Executable {
-	return r.Settings.Get().Executables
+	return r.SandboxState.Available && r.Executables != nil
 }
 
 // scopeOf is a variable's scope off the wire: the cluster, or "" for every

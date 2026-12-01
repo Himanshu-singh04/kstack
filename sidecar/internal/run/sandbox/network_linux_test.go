@@ -28,12 +28,14 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
 )
 
@@ -42,7 +44,7 @@ import (
 // directory read and the resolver in it.
 func internetRun(t *testing.T, s *Sandbox, args ...string) Run {
 	t.Helper()
-	base := resolved(t.TempDir())
+	base := realpath.Resolved(t.TempDir())
 	d := mkdirs(t, base, "kstack/runs/1-a", "work")
 	resolver := filepath.Join(d[0], "resolv.conf")
 	require.NoError(t, os.WriteFile(resolver, []byte("nameserver "+ResolverAddress+"\n"), 0o600))
@@ -75,7 +77,7 @@ func TestTheProbeIsBounded(t *testing.T) {
 	// Latency injected into the code under test: the fake outlasts the bound.
 	pasta := fakeBwrap(t, filepath.Join(t.TempDir(), "pasta"), "exec sleep 60")
 	// The bound can cut off the policy build too.
-	t.Cleanup(policyBuilds.Wait)
+	t.Cleanup(boundedCalls.Wait)
 	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap"}
 
 	s.probePasta(t.Context(), []string{pasta}, 10*time.Millisecond)
@@ -102,19 +104,44 @@ func TestAPastaThatFailsTheProbeSaysWhy(t *testing.T) {
 func TestThePastaProbePolicyIsBounded(t *testing.T) {
 	release := make(chan struct{})
 	// Cleanups run last first, so the build is released before it is waited on.
-	t.Cleanup(policyBuilds.Wait)
+	t.Cleanup(boundedCalls.Wait)
 	t.Cleanup(func() { close(release) })
-	old := buildProbePolicy
-	buildProbePolicy = func(*Sandbox, string, string, string) Policy {
+	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap"}
+	s.buildProbePolicy = func(string, string, string) Policy {
 		<-release
 		return Policy{}
 	}
-	t.Cleanup(func() { buildProbePolicy = old })
-	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap"}
 
 	_, err := s.tryPasta(t.Context(), "/bin/true", 10*time.Millisecond)
 
 	assert.EqualError(t, err, "no answer in 10ms")
+}
+
+// A pasta probe whose check never answers fails at its bound too.
+func TestThePastaProbesCheckIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, started, release := hangingCheck()
+		defer release()
+
+		_, err := s.tryPasta(t.Context(), "/bin/true", 10*time.Millisecond)
+
+		requireStarted(t, started)
+		assert.EqualError(t, err, "no answer in 10ms")
+	})
+}
+
+// A pasta probe whose denial lookup hangs after its check fails at its bound
+// too.
+func TestThePastaProbesDenialLookupIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, started, release := hangingDenial()
+		defer release()
+
+		_, err := s.tryPasta(t.Context(), "/bin/true", 10*time.Millisecond)
+
+		requireStarted(t, started)
+		assert.EqualError(t, err, "no answer in 10ms")
+	})
 }
 
 // A probe past its bound ends pasta's child too. Killed during setup, pasta
@@ -128,7 +155,7 @@ func TestAProbePastItsBoundEndsPastasChild(t *testing.T) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	})
-	t.Cleanup(policyBuilds.Wait)
+	t.Cleanup(boundedCalls.Wait)
 	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap"}
 	done := make(chan struct{})
 
@@ -142,6 +169,20 @@ func TestAProbePastItsBoundEndsPastasChild(t *testing.T) {
 	assert.Equal(t, pasta+": no answer in 500ms", reason)
 	assert.Eventually(t, func() bool { return len(processesOf(token)) == 0 }, testutil.Timeout, 10*time.Millisecond,
 		"processes left: %v", processesOf(token))
+}
+
+// A probe whose policy cannot be enforced fails, saying why: here, a home
+// the kernel cannot name.
+func TestAPastaProbeWithARefusedPolicyFails(t *testing.T) {
+	pasta := fakeBwrap(t, filepath.Join(t.TempDir(), "pasta"), "exit 0")
+	t.Setenv("HOME", unnameable(t))
+	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap"}
+
+	s.probePasta(t.Context(), []string{pasta}, time.Minute)
+
+	available, reason := s.NetworkStatus()
+	assert.False(t, available)
+	assert.Contains(t, reason, "the path of")
 }
 
 // With no temporary directory to run in, the pasta probe fails, saying why.
@@ -217,9 +258,9 @@ func TestAPastaFailureFailsTheRun(t *testing.T) {
 	assert.NoFileExists(t, marker)
 }
 
-// pastaArgs is what args, a run's under sandbox-pasta, hands pasta: its flags,
+// splitPastaArgs is what args, a run's under sandbox-pasta, hands pasta: its flags,
 // then the command after the -- that ends them.
-func pastaArgs(t *testing.T, args []string) (flags, command []string) {
+func splitPastaArgs(t *testing.T, args []string) (flags, command []string) {
 	t.Helper()
 	require.Equal(t, []string{PastaCommand, "--", "/usr/bin/pasta"}, args[1:4])
 	rest := args[4:]
@@ -234,7 +275,7 @@ func TestARunStartsPastaThroughTheLauncher(t *testing.T) {
 	cmd := command(t, s, t.Context(), internetRun(t, s, "-c", "true"))
 
 	assert.Equal(t, os.Args[0], cmd.Path)
-	_, rest := pastaArgs(t, cmd.Args)
+	_, rest := splitPastaArgs(t, cmd.Args)
 	assert.Equal(t, "/usr/bin/bwrap", rest[0])
 }
 
@@ -244,10 +285,8 @@ func TestTheProbePassesARunsPastaFlags(t *testing.T) {
 	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap", pasta: "/usr/bin/pasta"}
 	r := internetRun(t, s, "-c", "true")
 
-	run, _ := pastaArgs(t, command(t, s, t.Context(), r).Args)
-	probeCmd, err := s.pastaCommand(t.Context(), s.pasta, r, "", false)
-	require.NoError(t, err)
-	probe, _ := pastaArgs(t, probeCmd.Args)
+	run, _ := splitPastaArgs(t, command(t, s, t.Context(), r).Args)
+	probe, _ := splitPastaArgs(t, slices.Concat([]string{s.self}, s.pastaArgs(s.bwrap, s.pasta, r, compiledRules(t, r.Policy), "", false)))
 
 	assert.Equal(t, "--config-net", run[0])
 	assert.Equal(t, append(slices.Clone(probeNet), run[1:]...), probe)
@@ -259,7 +298,7 @@ func TestTheProbePassesARunsPastaFlags(t *testing.T) {
 func TestANetworkRunAsksBwrapForTheUsersIDsAndNoCapability(t *testing.T) {
 	s := &Sandbox{self: os.Args[0], bwrap: "/usr/bin/bwrap", pasta: "/usr/bin/pasta"}
 
-	_, rest := pastaArgs(t, command(t, s, t.Context(), internetRun(t, s, "-c", "true")).Args)
+	_, rest := splitPastaArgs(t, command(t, s, t.Context(), internetRun(t, s, "-c", "true")).Args)
 	bwrap := strings.Join(rest[1:], " ")
 
 	assert.True(t, strings.HasPrefix(bwrap,
@@ -294,7 +333,7 @@ func networked(t *testing.T) *Sandbox {
 // resolver: what a run with the internet adds to its Always part.
 func netKstack(t *testing.T) (kstack, runDir, resolver string) {
 	t.Helper()
-	base := resolved(t.TempDir())
+	base := realpath.Resolved(t.TempDir())
 	runDir = mkdirs(t, base, "kstack/runs/1-a")[0]
 	resolver = filepath.Join(runDir, "resolv.conf")
 	require.NoError(t, os.WriteFile(resolver, []byte("nameserver "+ResolverAddress+"\n"), 0o600))
@@ -345,7 +384,7 @@ func TestANetworkRunHoldsNoCapability(t *testing.T) {
 // read what lies under it.
 func TestANetworkRunCannotUnmountANeverPath(t *testing.T) {
 	s := networked(t)
-	denied := resolved(t.TempDir())
+	denied := realpath.Resolved(t.TempDir())
 	require.NoError(t, os.WriteFile(filepath.Join(denied, "secret"), []byte("s3cret"), 0o600))
 	r := withNet(t, shRun(t, `umount "$D" 2>&1 || echo refused; cat "$D/secret" 2>&1`, "D="+denied))
 	r.always.Deny = append(r.always.Deny, denied)

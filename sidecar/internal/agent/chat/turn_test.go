@@ -329,19 +329,19 @@ func TestAToolCallChangeIsAModifiedFrame(t *testing.T) {
 	}})
 	fakeOf(s).SetToolCalls(llm.StagedCall("echo", `{}`))
 	msg := send(t, s, nil, "1", "hi")
-	st, err := s.WatchMessages(t.Context(), msg.ChatID)
+	st, err := s.WatchMessageCollection(t.Context(), msg.ChatID)
 	require.NoError(t, err)
 
-	running := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	running := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.ID == msg.ID && strings.Contains(string(f.Message.ToolCalls), `"status":"Running"`)
 	})
 	seen := running.Message.ToolCalls
 	close(release)
-	done := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	done := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.ID == msg.ID && strings.Contains(string(f.Message.ToolCalls), `"status":"Succeeded"`)
 	})
 
-	assert.Equal(t, DeltaFrameModified, done.Type)
+	assert.Equal(t, CollectionWatchFrameModified, done.Type)
 	assert.Equal(t, seen, running.Message.ToolCalls, "an emitted frame is never mutated")
 	assert.Contains(t, string(running.Message.ToolCalls), `"output":""`)
 }
@@ -486,10 +486,10 @@ func TestCitationsAreReadByTheRunsDialect(t *testing.T) {
 	fakeOf(s).SetCitations(source)
 	fakeOf(s).SetToolCalls(llm.StagedCall("echo", `{}`))
 	msg := send(t, s, nil, "1", "what shipped in 1.36?")
-	st, err := s.WatchMessages(t.Context(), msg.ChatID)
+	st, err := s.WatchMessageCollection(t.Context(), msg.ChatID)
 	require.NoError(t, err)
 
-	live := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	live := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.ID == msg.ID && strings.Contains(string(f.Message.Citations), "kubernetes.io")
 	})
 	close(release)
@@ -554,9 +554,9 @@ func TestAnInterruptedReplyKeepsItsQueries(t *testing.T) {
 		fakeOf(s).SetServerUses(map[string]int{anthropicwebsearch.Name: 1})
 		fakeOf(s).SetGate(make(chan struct{}))
 		msg := send(t, s, nil, "1", "what shipped in 1.36?")
-		st, err := s.WatchMessages(t.Context(), msg.ChatID)
+		st, err := s.WatchMessageCollection(t.Context(), msg.ChatID)
 		require.NoError(t, err)
-		awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+		awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 			return f.Message != nil && f.Message.ID == msg.ID && strings.Contains(string(f.Message.ToolCalls), `"runsOn":"Provider"`)
 		})
 
@@ -600,10 +600,10 @@ func TestASearchIsAProviderRow(t *testing.T) {
 	fakeOf(s).SetReply(llm.Chunk{Kind: llm.ChunkServer, Call: searched}, llm.Chunk{Text: "It "}, llm.Chunk{Text: "shipped."})
 	fakeOf(s).SetGate(gate)
 	msg := send(t, s, nil, "1", "what shipped in 1.36?")
-	st, err := s.WatchMessages(t.Context(), msg.ChatID)
+	st, err := s.WatchMessageCollection(t.Context(), msg.ChatID)
 	require.NoError(t, err)
 
-	live := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	live := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		return f.Message != nil && f.Message.ID == msg.ID && strings.Contains(string(f.Message.ToolCalls), `"runsOn":"Provider"`)
 	})
 	close(gate)
@@ -964,7 +964,7 @@ func TestASettleThatFailsUntilStopLeavesTheRunForTheNextStart(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	stop, err := s.Start(t.Context())
 	require.NoError(t, err)
@@ -1050,7 +1050,7 @@ func TestASettleThatLandsOnRetryReachesTheListWatch(t *testing.T) {
 	stepClock(s)
 	answers := settleSeam(s)
 	msg := send(t, s, nil, "1", "hi")
-	st, err := s.WatchList(t.Context())
+	st, err := s.WatchCollection(t.Context())
 	require.NoError(t, err)
 	sent := collectChatSnapshot(t, st.Frames)
 	require.Len(t, sent, 1)
@@ -1058,8 +1058,8 @@ func TestASettleThatLandsOnRetryReachesTheListWatch(t *testing.T) {
 	answers <- errRefused
 	answers <- nil
 
-	awaitFrame(t, st.Frames, func(f ChatWatchFrame) bool {
-		return f.Type == DeltaFrameModified && f.Chat.ID == msg.ChatID && f.Chat.UpdatedAt.After(sent[0].UpdatedAt)
+	awaitFrame(t, st.Frames, func(f ChatCollectionWatchFrame) bool {
+		return f.Type == CollectionWatchFrameModified && f.Chat.ID == msg.ChatID && f.Chat.UpdatedAt.After(sent[0].UpdatedAt)
 	})
 }
 
@@ -1349,7 +1349,7 @@ func TestAStrandedAnswerKeepsItsLastCheckpoint(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	s.checkpointEvery = 0
 	stop, err := s.Start(t.Context())
@@ -1569,7 +1569,7 @@ func TestATurnsRuntimeCarriesItsChatsSwitch(t *testing.T) {
 		assert.NoError(t, err)
 	}
 	s = startServiceWithTool(t, runtimeTool{testTool: testTool{name: "where"}, before: flip})
-	s.sandboxStatus = sandbox.Status{Available: true}
+	s.sandboxState = sandbox.State{Available: true}
 	msg := sendAndSettle(t, s, nil, "1", "first", "hi")
 	_, err := s.SetSandboxDisabled(t.Context(), msg.ChatID, true)
 	require.NoError(t, err)
@@ -1605,6 +1605,19 @@ func TestATurnIsNotOfferedAToolTheUserTurnedOff(t *testing.T) {
 	next := send(t, s, &msg.ChatID, "2", "again")
 	awaitSettled(t, s, msg.ChatID, next.ID)
 	assert.Equal(t, []string{"echo", "other"}, offered(fakeOf(s).LastRequest()))
+}
+
+// A tool whose stored setting Kstack cannot use leaves the offer.
+func TestATurnIsNotOfferedAToolWhoseSettingCannotBeUsed(t *testing.T) {
+	t.Parallel()
+
+	s := startServiceWithTool(t, testTool{name: "echo"}, testTool{name: "other"})
+	_, err := s.db.Write.Exec(`INSERT INTO settings (key, value, created_at, updated_at) VALUES ('tools.echo.enabled', 'yes', 0, 0)`)
+	require.NoError(t, err)
+
+	msg := send(t, s, nil, "1", "hi")
+	awaitSettled(t, s, msg.ChatID, msg.ID)
+	assert.Equal(t, []string{"other"}, offered(fakeOf(s).LastRequest()))
 }
 
 // An always-on tool stays in the offer whatever its stored setting says.
@@ -1674,7 +1687,7 @@ func TestASendThatCannotReadTheToolSettingsIsRefused(t *testing.T) {
 	t.Parallel()
 
 	s := startServiceWithTool(t, testTool{name: "echo"})
-	_, err := s.db.Write.Exec(`DROP TABLE tool_settings`)
+	_, err := s.db.Write.Exec(`DROP TABLE settings`)
 	require.NoError(t, err)
 
 	_, err = s.Send(t.Context(), nil, ModeChat, "1", false, false, false, "fake", "fake", "high", reqID("1"), "hi", nil)

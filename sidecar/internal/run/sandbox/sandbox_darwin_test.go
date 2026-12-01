@@ -44,6 +44,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
 )
 
@@ -88,7 +89,7 @@ func ruleAt(t *testing.T, text, name string) int {
 // run's own directory. Its policy is the Workspace policy on s.
 func profileRun(t *testing.T, s *Sandbox) (Run, string) {
 	t.Helper()
-	base := resolved(t.TempDir())
+	base := realpath.Resolved(t.TempDir())
 	d := mkdirs(t, base, "home/.cargo/bin", "tools/bin", "data/chats/c/workspace", "cache/tmp/1-a", "runtime/runs/1-a")
 	home := filepath.Join(base, "home")
 	addToolchain(t, "~/.cargo")
@@ -136,7 +137,7 @@ func TestTheProfileWritesNoPathIntoItsText(t *testing.T) {
 	odd := mkdirs(t, base, "data/we\"ird)\n(allow default)")[0]
 	r.Policy.Always.Write[0], r.Dir = odd, odd
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 
 	assert.NotContains(t, text, base)
 	assert.NotContains(t, text, "(allow default)")
@@ -157,13 +158,13 @@ func TestTheProfileNamesWhatARunReads(t *testing.T) {
 	s := &Sandbox{self: "/bin/sh"}
 	r, base := profileRun(t, s)
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 	params := paramsOf(t, args)
 
-	reads := []string{resolved("/bin/sh"), filepath.Join(base, "home", ".cargo"), filepath.Join(base, "tools", "bin")}
+	reads := []string{realpath.Resolved("/bin/sh"), filepath.Join(base, "home", ".cargo"), filepath.Join(base, "tools", "bin")}
 	for _, p := range platformLists.System {
 		if _, err := os.Stat(p); err == nil {
-			reads = append(reads, resolved(p))
+			reads = append(reads, realpath.Resolved(p))
 		}
 	}
 	for _, p := range reads {
@@ -191,7 +192,7 @@ func TestAProfilePathIsResolved(t *testing.T) {
 	socket := filepath.Join(sockLink, "proxy.sock")
 	r.Policy.Network.Relays = []Relay{{Port: 4321, Socket: socket}}
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 	params := paramsOf(t, args)
 
 	ruleNamed(t, text, params, writeRule, filepath.Join(base, "data", "chats", "c", "workspace"))
@@ -210,7 +211,7 @@ func TestTheProfileDeniesBetweenTheReadsAndTheRunsOwn(t *testing.T) {
 	brew := mkdirs(t, base, "tools/bin/var")[0]
 	r.Policy.Files.Deny = []string{brew}
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 	params := paramsOf(t, args)
 
 	cargo := filepath.Join(base, "home", ".cargo")
@@ -243,12 +244,12 @@ func TestTheProfileKeepsARunsOwnRootsInPlace(t *testing.T) {
 	extra := mkdirs(t, base, "extra")[0]
 	r.Policy.Files.Write = append(r.Policy.Files.Write, extra)
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 	params := paramsOf(t, args)
 
 	deny := `(deny file-write-unlink file-write-create (literal (param "%s")))`
 	for _, p := range r.Policy.Always.Write {
-		name := nameOf(t, params, "RULE", resolved(p))
+		name := nameOf(t, params, "RULE", realpath.Resolved(p))
 		assert.Contains(t, text, fmt.Sprintf(writeRule, name)+"\n"+fmt.Sprintf(deny, name))
 	}
 	name := nameOf(t, params, "RULE", extra)
@@ -262,7 +263,7 @@ func TestTheProfileDeniesALinkedCredentialPathUnderARoot(t *testing.T) {
 	r, base := profileRun(t, s)
 	require.NoError(t, os.Symlink("/usr/share", filepath.Join(base, "home", ".aws")))
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 
 	ruleNamed(t, text, paramsOf(t, args), denyRule, "/usr/share")
 }
@@ -274,13 +275,13 @@ func TestTheProfileLetsEveryAncestorBeStattedAfterTheDenials(t *testing.T) {
 	s := &Sandbox{self: "/bin/sh"}
 	r, base := profileRun(t, s)
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 	params := paramsOf(t, args)
 
 	lastDenial := strings.LastIndex(text, "(deny file-read* file-write*")
 	fixed := strings.Index(text, `(allow file-read-data (literal "/"))`)
 	require.Greater(t, fixed, lastDenial)
-	for _, p := range []string{"/", base, filepath.Join(base, "data"), filepath.Join(base, "data", "chats", "c"), filepath.Dir(resolved("/bin/sh"))} {
+	for _, p := range []string{"/", base, filepath.Join(base, "data"), filepath.Join(base, "data", "chats", "c"), filepath.Dir(realpath.Resolved("/bin/sh"))} {
 		name := nameOf(t, params, "UP", p)
 		assert.Contains(t, text, `(allow file-read-metadata (literal (param "`+name+`")))`)
 		assert.Greater(t, ruleAt(t, text, name), fixed)
@@ -293,12 +294,12 @@ func TestOnlyARunWithASocketHasNetwork(t *testing.T) {
 	s := &Sandbox{self: "/bin/sh"}
 	r, _ := profileRun(t, s)
 
-	text, args := s.profile(r)
+	text, args := s.profile(r, compiledRules(t, r.Policy))
 	assert.NotContains(t, text, "network")
 	assert.NotContains(t, paramsOf(t, args), "SOCKET")
 
 	r.Policy.Network.Relays = []Relay{{Port: 4321, Socket: filepath.Join(r.Policy.Always.Read[0], "proxy.sock")}}
-	text, _ = s.profile(r)
+	text, _ = s.profile(r, compiledRules(t, r.Policy))
 	assert.Contains(t, text, `(allow network-bind network-inbound (local tcp4 "localhost:4321"))`)
 	assert.Contains(t, text, `(remote tcp4 "localhost:4321")`)
 	assert.Contains(t, text, `(remote unix-socket (path-literal (param "SOCKET")))`)
@@ -356,7 +357,7 @@ func TestWithoutSandboxExecThereIsNoSandbox(t *testing.T) {
 	s, v := probe(t.Context(), filepath.Join(t.TempDir(), "sandbox-exec"), testutil.Timeout)
 
 	assert.Nil(t, s)
-	assert.Equal(t, Status{Reason: "sandbox-exec not found"}, v)
+	assert.Equal(t, State{Reason: "sandbox-exec not found"}, v)
 }
 
 // A probe with no home to read or no directory to probe in has no sandbox, and
@@ -367,12 +368,12 @@ func TestAProbeWithoutItsDirectoriesSaysWhich(t *testing.T) {
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	s, v := probe(t.Context(), path, testutil.Timeout)
 	assert.Nil(t, s)
-	assert.Equal(t, Status{Reason: "cannot make a directory to probe in"}, v)
+	assert.Equal(t, State{Reason: "cannot make a directory to probe in"}, v)
 
 	t.Setenv("HOME", "")
 	s, v = probe(t.Context(), path, testutil.Timeout)
 	assert.Nil(t, s)
-	assert.Equal(t, Status{Reason: "cannot find the home directory"}, v)
+	assert.Equal(t, State{Reason: "cannot find the home directory"}, v)
 }
 
 // With no descriptor free under the open-files limit, no port can be taken.
@@ -398,7 +399,7 @@ func TestAProbeWithNoDescriptorFreeHasNoSandbox(t *testing.T) {
 	s, v := probe(t.Context(), path, testutil.Timeout)
 
 	assert.Nil(t, s)
-	assert.Equal(t, Status{Reason: "cannot make the runs' lifeline"}, v)
+	assert.Equal(t, State{Reason: "cannot make the runs' lifeline"}, v)
 }
 
 // A profile the launcher refuses fails the probe with its stderr's first line.
@@ -408,7 +409,7 @@ func TestAProbeThatFailsSaysWhy(t *testing.T) {
 	s, v := probe(t.Context(), path, testutil.Timeout)
 
 	assert.Nil(t, s)
-	assert.Equal(t, Status{Reason: "sandbox_apply: Operation not permitted"}, v)
+	assert.Equal(t, State{Reason: "sandbox_apply: Operation not permitted"}, v)
 }
 
 // A launcher that runs true under the profile is a sandbox that confines,
@@ -430,12 +431,12 @@ func TestAProbeThatRunsIsASandbox(t *testing.T) {
 // command unconfined. The launcher hangs on purpose: the probe's own timeout
 // ends it.
 func TestAProbeThatTimesOutKeepsTheSandbox(t *testing.T) {
-	t.Cleanup(policyBuilds.Wait)
+	t.Cleanup(boundedCalls.Wait)
 	s, v := probe(t.Context(), launcher(t, "exec sleep 60\n"), 10*time.Millisecond)
 
 	require.NotNil(t, s)
 	closing(t, s)
-	assert.Equal(t, Status{Available: true, Reason: "Seatbelt, unconfirmed: the probe did not finish within 10ms", NetworkAvailable: true}, v)
+	assert.Equal(t, State{Available: true, Reason: "Seatbelt, unconfirmed: the probe did not finish within 10ms", NetworkAvailable: true}, v)
 	assert.True(t, s.Confines())
 }
 
@@ -448,7 +449,7 @@ func TestTheCommandIsSandboxExecOverTheProfile(t *testing.T) {
 
 	cmd := command(t, s, t.Context(), r)
 
-	text, params := s.profile(r)
+	text, params := s.profile(r, compiledRules(t, r.Policy))
 	assert.Equal(t, "/usr/bin/sandbox-exec", cmd.Path)
 	assert.Equal(t, slices.Concat([]string{"/usr/bin/sandbox-exec", "-p", text}, params,
 		[]string{"/bin/kstack-sidecar", InitCommand, "--", "/bin/kstack-sidecar", ShellCommand, "--", "/bin/sh", "-c", "exit 0"}), cmd.Args)
@@ -482,7 +483,7 @@ func TestEveryRunStartsAsTheForwarder(t *testing.T) {
 	r.Policy.Limits = Limits{CPUSeconds: 7, OpenFiles: 64, Processes: 512}
 	_, args = s.argv(r)
 	assert.Equal(t, []string{
-		InitCommand, "--", "/bin/kstack-sidecar", ShellCommand, "--cpu", "7", "--files", "64", "--processes", "513", "--", "/bin/sh", "-c", "--port 1",
+		InitCommand, "--", "/bin/kstack-sidecar", ShellCommand, "--cpu", "7", "--cpu-grace", "5", "--files", "64", "--processes", "513", "--", "/bin/sh", "-c", "--port 1",
 	}, args)
 }
 
@@ -500,16 +501,33 @@ func TestAMemoryLimitIsRefused(t *testing.T) {
 // A profile that hangs, as one resolving a path on a stalled network mount
 // does, holds the command only until its context ends.
 func TestACommandWhoseProfileHangsIsRefusedWhenItsContextEnds(t *testing.T) {
-	release := make(chan struct{})
-	buildProfile = func(*Sandbox, Run) (string, []string) { <-release; return "", nil }
-	t.Cleanup(func() { close(release); buildProfile = (*Sandbox).profile })
+	release, started := make(chan struct{}), make(chan struct{})
+	// Cleanups run last first, so the build is released before it is waited on.
+	t.Cleanup(boundedCalls.Wait)
+	t.Cleanup(func() { close(release) })
+	s := &Sandbox{self: "/bin/sh", launcher: "/usr/bin/true"}
+	s.buildProfile = func(Run, []rule) (string, []string) {
+		close(started)
+		<-release
+		return "", nil
+	}
 	ctx, cancel := context.WithCancel(t.Context())
+	type made struct {
+		cmd *exec.Cmd
+		err error
+	}
+	done := make(chan made, 1)
+
+	go func() {
+		cmd, err := s.Command(ctx, Run{Shell: "/bin/sh"})
+		done <- made{cmd, err}
+	}()
+	testutil.Wait(t, started, "the profile build to start")
 	cancel()
 
-	cmd, err := (&Sandbox{self: "/bin/sh", launcher: "/usr/bin/true"}).Command(ctx, Run{Shell: "/bin/sh"})
-
-	assert.Nil(t, cmd)
-	assert.ErrorIs(t, err, context.Canceled)
+	m := testutil.Recv(t, done, "Command to return while the build hangs")
+	assert.Nil(t, m.cmd)
+	assert.ErrorIs(t, m.err, context.Canceled)
 }
 
 // The port a run's kubeconfig dials is a free loopback one, which the
@@ -872,7 +890,7 @@ func TestHomebrewsVarIsDenied(t *testing.T) {
 func TestEtcSecretsStayHidden(t *testing.T) {
 	s := confining(t)
 	m := standIn(t)
-	etc := filepath.Join(resolved(m.base), "etc")
+	etc := filepath.Join(realpath.Resolved(m.base), "etc")
 	hosts := write(t, etc, "hosts")
 	require.NoError(t, os.WriteFile(hosts, []byte("hosts-read"), 0o644))
 	key := write(t, etc, "ssh/ssh_host_ed25519_key")
@@ -968,7 +986,7 @@ func TestEachToolchainLocationRunsAProgram(t *testing.T) {
 			assert.Equal(t, "tool-ran", lines[0])
 			require.Len(t, lines, 1+len(l.Env))
 			for _, v := range lines[1:] {
-				assert.True(t, within(v, m.home), "%s is not under the home", v)
+				assert.True(t, realpath.Within(v, m.home), "%s is not under the home", v)
 			}
 		})
 	}
@@ -1224,7 +1242,7 @@ func TestAnotherProcessesLaunchStringsAreRefused(t *testing.T) {
 var setuidPrograms = []string{"/usr/bin/sudo", "/usr/bin/su", "/usr/bin/login", "/usr/libexec/security_authtrampoline"}
 
 func TestTheProfileRefusesSetuidPrograms(t *testing.T) {
-	text, _ := (&Sandbox{self: "/bin/kstack-sidecar"}).profile(Run{})
+	text, _ := (&Sandbox{self: "/bin/kstack-sidecar"}).profile(Run{}, nil)
 	allow, deny := strings.Index(text, "(allow process-exec)\n"), strings.Index(text, "(deny process-exec\n")
 	require.NotEqual(t, -1, deny, text)
 	assert.Less(t, allow, deny)
@@ -1484,7 +1502,7 @@ func TestTheCompiledProfileMatchesTheGolden(t *testing.T) {
 		"cluster": f.run(s, true), "no-cluster": f.run(s, false), "internet": f.withInternet(s, f.run(s, true)),
 	} {
 		t.Run(name, func(t *testing.T) {
-			text, args := s.profile(r)
+			text, args := s.profile(r, compiledRules(t, r.Policy))
 			f.golden(t, "profile_darwin_"+name+".golden", f.inlined(t, text, args))
 		})
 	}
@@ -1581,7 +1599,7 @@ func TestARunWithAnUnpassableVariableIsRefused(t *testing.T) {
 // A probe whose context ended before it answered is the context's error, not
 // a verdict: read as one it would say there is no sandbox.
 func TestAProbeCutShortIsAnError(t *testing.T) {
-	t.Cleanup(policyBuilds.Wait)
+	t.Cleanup(boundedCalls.Wait)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 

@@ -22,11 +22,11 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   reason (`ReasonUIDUnreadable`) and nothing else: no failure count, no "next attempt in 4m", no
   distinction between the serverUID probe failing and the principal probe failing.
   **Shape to build:** a per-probe row — name, `lastAttempt {reason, message, at}`, failures /
-  failing-since, next attempt, in flight — on its own subscription (a gauge, like the schedule: it
-  moves after the record settles, so it must not be a field on `Cluster`; see the gauge bullet in
+  failing-since, next attempt, in flight — on its own subscription (a state watch, like the schedule: it
+  moves after the record settles, so it must not be a field on `Cluster`; see the state watch bullet in
   `sidecar/CLAUDE.md`). **Note what it subsumes:** `Schedule.probing` becomes a field on the
   connection's row, read off the same snapshot. **Weigh:** five bare `nextAttemptAt`s would be no
-  more useful than the one `clusterScheduleWatch` already serves — the reason/failure detail is
+  more useful than the one `clusterScheduleStateWatch` already serves — the reason/failure detail is
   the whole point, so build the row or build nothing.
 
 - **`classify` has no `*apierrors.StatusError` branch.** Every probe reads a raw path today, so a
@@ -105,7 +105,7 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
     file size versus rows held, and whether a vacuum sweep is visible as sync latency. None of
     these are guesses to apply blind.
 
-- **Paged object watches.** Nothing pages anywhere: `clusterCachedDataObjectsWatch` snapshots a kind's whole set and ships every `rawJSON` body over the IPC bridge. On a large kind that is the dominant cost of the dashboard — bigger than anything [the read split](adr/2026-08-29-object-read-split.md) addresses, which only shrinks the sidecar's half.
+- **Paged object watches.** Nothing pages anywhere: `clusterCachedDataObjectCollectionWatch` snapshots a kind's whole set and ships every `rawJSON` body over the IPC bridge. On a large kind that is the dominant cost of the dashboard — bigger than anything [the read split](adr/2026-08-29-object-read-split.md) addresses, which only shrinks the sidecar's half.
   - **The snapshot read bounds easily; the cursor reads do not.** Bound `ObjectsWithCursor` by a keyset range — `AND (namespace, name) > (?, ?) ORDER BY namespace, name LIMIT ?` — and the snapshot is a window. The changes read past the cursor name objects, not positions, so a window's watch has to re-derive the range when one lands in or next to it: an insert above the window, a rename that moves a row out of it, a delete that pulls the next row in are then just "what is in the range now vs. what was", never a shift to reason about. Two things are already in place: `objects_kind_ns_name(api_version, kind, namespace, name)` is exactly the keyset index for that order, and `kind_counts` gives the total for a scrollbar in O(1) with no scan.
   - **Settle the sort/filter contract first — it is the whole decision.** Paging trades *sort and filter by anything, client-side* for *sort and filter by what the store indexes*. `objects` carries `namespace`, `name`, `created_at`, `status_summary`, `ready_count`/`total_count`, `restart_count` and `host` as real columns, and `labels` is joinable for selector filters, so the common orders are servable. What is not: the kind-specific columns `src/components/dashboard/objects-table/columns/` derives from `rawJSON` client-side — sorting a paged Pods table by Restarts asks for an order the store cannot produce. Either accept that those columns do not sort, promote more of them into columns at write time (`projectObject` already extracts several), or do not page. A product call, not a storage one.
   - **The protocol wrinkle:** subscription variables are fixed for the life of a subscription, so moving the window means resubscribing — a debounced resubscribe per scroll settle, re-snapshotting a window's worth of rows. Cheap, but it makes the window a subscription variable (or a search param) rather than client state, and every move is a round trip.
@@ -114,14 +114,14 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
 - **Namespaced watches.** Every objects and events watch streams a kind's whole set, so a
   dashboard page under a namespace scope filters client-side (a data gap of the new dashboard,
   [#881](https://github.com/kstackhq/kstack/issues/881)). The objects and events watches could
-  take a `namespace` argument, as `clusterCachedDataKindsWatch` does.
+  take a `namespace` argument, as `clusterCachedDataKindCollectionWatch` does.
 
 - **A health verdict per object and per kind.** The dashboard has no shared definition of a problem, so the sidebar draws no problem badges and no *Show only kinds with problems*, and the kind pages' status tabs and the Overview's *Needs attention* have nothing to count (a data gap of the new dashboard, [#881](https://github.com/kstackhq/kstack/issues/881)). The client cannot fill the gap: the kinds watch carries counts alone, and judging objects in the webview would mean streaming every kind's objects to badge the sidebar.
   - **Decide the definition first — it is a product call.** Per kind, which state is a problem: a Pod failed or unknown, a container waiting on CrashLoopBackOff or ImagePullBackOff, or not ready; a Deployment, StatefulSet or DaemonSet below its desired ready replicas; a failed Job; a Node not Ready or under pressure; a PVC Pending or Lost. Whether restarts count, and which kinds have no verdict at all. Record it in an ADR.
   - **Shape:** the sidecar judges each object as it writes it, next to what `projectObject` already extracts (`status_summary`, `ready_count`/`total_count`, `restart_count`), and serves a verdict on `ClusterCachedDataObject` and a problem count on `ClusterCachedDataKind`, streamed like `count`.
   - **Then the webview:** a `ProblemBadge` on `NavItem` and `NavGroup` (a closed group sums its kinds), *Show only kinds with problems*, and Overview's badge, whose meaning the Overview page settles.
 
-- **One measurement per cache for the stats gauge, not one per subscriber.** `cachesAPI.WatchStats` builds its whole loop inside `NewStream`'s pump (`services/cluster/caches.go:347`, `stream.go:180`), so every subscriber gets its own: three windows on one cache means three 5-second tickers, three file measurements, and three sets of row-count queries against the same file. The counts are the expensive half — the file measurement is three `os.Stat` calls, the counts are SQL. Nothing is wrong with the answers; the work is just done N times. **Shape:** one measurement stream per cache, multicast to its subscribers, the way the delta watches already fan out — the pump moves off the subscription and onto the cache, and a subscriber joins the running one and gets the current value on arrival (the gauge is current-on-subscribe, so a joiner must not wait for the next tick). `WatchHealth` has the same per-subscriber shape over the records, so whatever carries the multicast should be able to serve both. **Not blocked on anything**, and independent of the cache size ceiling: the janitor's own measurement is a different caller with a different lifetime, and is not what this de-dupes.
+- **One measurement per cache for the stats state watch, not one per subscriber.** `cachesAPI.WatchStatsState` builds its whole loop inside `NewStream`'s pump (`services/cluster/caches.go:347`, `stream.go:180`), so every subscriber gets its own: three windows on one cache means three 5-second tickers, three file measurements, and three sets of row-count queries against the same file. The counts are the expensive half — the file measurement is three `os.Stat` calls, the counts are SQL. Nothing is wrong with the answers; the work is just done N times. **Shape:** one measurement stream per cache, multicast to its subscribers, the way the delta watches already fan out — the pump moves off the subscription and onto the cache, and a subscriber joins the running one and gets the current value on arrival (a state watch is current-on-subscribe, so a joiner must not wait for the next tick). `WatchHealthKeyedState` has the same per-subscriber shape over the records, so whatever carries the multicast should be able to serve both. **Not blocked on anything**, and independent of the cache size ceiling: the janitor's own measurement is a different caller with a different lifetime, and is not what this de-dupes.
 
 - **A proactive refresh for the Kstack Cloud connector.** The engine refreshes an access token only when `Sign` needs one (`services/connectors/internal/oauthconn/sign.go`), and nothing signs with the Kstack session, so it is never refreshed: the app can show an account whose refresh token the issuer has already expired. What remains: a refresh before expiry, or a check at launch.
 - **Stop deleting the old `auth-token` keyring entry.** A goroutine of `kstackcloud`'s deletes it at every launch, once the engine has restored (`services/connectors/kstackcloud`). Remove the delete, its tests and its `docs/persisted-data.md` row once no supported build wrote that entry (`desktop/v0.0.1` and earlier).
@@ -153,7 +153,7 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
     [a launch restores keyring credentials in the background](adr/2026-11-20-a-launch-restores-keyring-credentials-in-the-background.md).
   - The app, on Linux with the login keyring locked, for a keyed provider no connector signs with
     a saved key and its environment key both: the window opens with the prompt up and every
-    connector row and gauged provider row *checking*; a turn to that provider waits; unlocked, the
+    connector row and watched provider row *checking*; a turn to that provider waits; unlocked, the
     rows settle, the provider on *Using a saved key*, and the turn runs. Dismissed instead: one
     prompt, every connector signed out, the provider on its environment key, the turn under it.
 - **Read the keyring again after a restore found it unreadable.** A dismissed prompt or an
@@ -268,7 +268,7 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   `Deny` rule. A flag could carry its own defaults: read-only, and namespace deletion refused in
   every mode. Guessing it from the context's name (`*prod*`) was weighed and left out, since it
   catches `nonprod` and misses a production cluster named otherwise → [ADR: permissions are
-  classes, modes and rules](adr/2026-10-02-permissions-are-classes-modes-and-rules-decided-at-the-proxy.md).
+  access levels, a boundary, modes and rules](adr/2026-11-25-permissions-are-access-levels-a-boundary-modes-and-rules-over-one-action.md).
   **Trigger:** a user asks for it.
 
 - **Ask for a sandboxed command's cluster reads under a locked-down mode (design first).** Today
@@ -408,7 +408,7 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   - **An `object_writes`-style log is the wrong trade at this size.** Of what a log buys the
     cached-data watches (→ [ADR: write positions](adr/2026-08-30-write-positions-and-the-deletes-log.md)), none lands here: the collection is one transcript; the
     coalesced net is what a chat wants, not every intermediate streaming state; and a resumable
-    cursor has the same missing consumer, since `useWatchSubscription` drops the previous
+    cursor has the same missing consumer, since `useFoldedSubscription` drops the previous
     generation's accumulator on reconnect. It also costs more here than there — an authoritative
     log appends in the write's own transaction, which puts an append on the checkpoint path (the
     one write the service is allowed to fail and skip), and a delete entry carries a final row
@@ -420,7 +420,7 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   - **Trigger:** a transcript long enough, or thinking blocks large enough, that a rows ping is
     visible in a profile. Unmeasured today, and small conversations will not produce it.
 
-- **Investigate scoping `chatsWatch` by mode and cluster server-side.** The watch is unscoped and the webview does both filters itself (`chatModeOf` and `clusterID` in `src/lib/chats.tsx`), so every window holds every chat of every cluster in both modes to draw one list. Scoping it to `(clusterID, mode)` would ship each window only its own. **What it costs.** `OpenChat` tells a deleted chat from another cluster's by looking in the list, so a scoped list leaves it nothing to look in — it would need a `chat(id)` read of its own, and the out-of-scope notice would then be driven by that read rather than by the fold. urql keys an operation on its variables, so each mode and each cluster switch opens its own connection and cold-lists, where today one watch serves the window. And the SQL needs an index the table does not have: `chat_by_recency` is `(updated_at DESC)`, and a scoped newest-first read wants `(cluster_id, mode, updated_at DESC)` — an `app.db` migration that creates it. **Trigger:** a chat count at which sending every chat to every window is visible in a profile, or a second consumer of the list that cannot filter client-side. Unmeasured today.
+- **Investigate scoping `chatCollectionWatch` by mode and cluster server-side.** The watch is unscoped and the webview does both filters itself (`chatModeOf` and `clusterID` in `src/lib/chats.tsx`), so every window holds every chat of every cluster in both modes to draw one list. Scoping it to `(clusterID, mode)` would ship each window only its own. **What it costs.** `OpenChat` tells a deleted chat from another cluster's by looking in the list, so a scoped list leaves it nothing to look in — it would need a `chat(id)` read of its own, and the out-of-scope notice would then be driven by that read rather than by the fold. urql keys an operation on its variables, so each mode and each cluster switch opens its own connection and cold-lists, where today one watch serves the window. And the SQL needs an index the table does not have: `chat_by_recency` is `(updated_at DESC)`, and a scoped newest-first read wants `(cluster_id, mode, updated_at DESC)` — an `app.db` migration that creates it. **Trigger:** a chat count at which sending every chat to every window is visible in a profile, or a second consumer of the list that cannot filter client-side. Unmeasured today.
 
 - **Explore comparing cluster cards by hash rather than by text.** `questionContent`
   (`sidecar/internal/agent/chat/service.go`) decides whether a send carries a card by comparing the
@@ -572,10 +572,11 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   - **Findings.** A view of what the runs found, its reports drawn as text.
 
 - **Rethink how settings sync (design first).** Settings live in two places today, and neither
-  syncs: `host.json` (the host's, such as the color scheme) and `settings.json`. Decide which
-  settings follow a user to another machine; whether a security setting may ever sync, and if so
-  only one that narrows, since a value from the cloud must never widen what a sandbox may do; and
-  how a synced value meets a file the user edits by hand. The sync design needs an ADR.
+  syncs: `host.json` (the host's, such as the color scheme) and `app.db`'s rows (the sidecar's).
+  Decide which settings follow a user to another machine; whether a security setting may ever
+  sync, and if so only one that narrows, since a value from the cloud must never widen what a
+  sandbox may do; and how the rows are scoped, since the `PATH` setting and the executables
+  describe one machine. The sync design needs an ADR.
   **Trigger:** the first setting that has to sync.
 
 - **Explore refactoring the login shell code.** Its three runs are spread over two packages and
@@ -685,6 +686,15 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
 
 ## Frontend (webview)
 
+- **`AppLogo` has no user.** No component renders `src/components/primitives/app-logo.tsx`,
+  and `design/components.json` still maps it to its Figma component. Decide whether the shell shows the logo again; if not, delete the file and its
+  manifest entry, and retire the Figma component.
+
+- **`PageHeader` is only a note.** `src/components/dashboard/page-header.tsx` draws one muted
+  paragraph, much as `Note` in `src/routes/dashboard.tsx` does. Decide whether the design keeps it
+  as its own component; if not, fold the two into one and update its `design/components.json`
+  entry.
+
 - **The dashboard tables' scrollbar ignores macOS's setting.** The tables draw a custom bar
   that always shows (`table-scrollbar`, `index.css`), since WebKit draws the rows' separators
   over its overlay bar. Moving the separators onto the cells (`border-separate`) did not stop
@@ -700,8 +710,8 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   node is not Ready, as the mockup's Pods frame does. The cache already holds the nodes.
 
 - **The object panel watches whole streams for one object.** Its YAML tab holds an `unshared`
-  `clusterCachedDataObjectsWatch` of the object's kind, and its Events tab an `unshared`
-  `clusterCachedDataEventsWatch` of the whole cache, each beside the page's own. **Shape:** watches
+  `clusterCachedDataObjectCollectionWatch` of the object's kind, and its Events tab an `unshared`
+  `clusterCachedDataEventCollectionWatch` of the whole cache, each beside the page's own. **Shape:** watches
   scoped to one object (by `uid`, or namespace and name), which the pod detail page (dashboard
   spec, step 4) wants too.
 - **An object's Events tab also shows an earlier object's events.** The events watch names an
@@ -843,11 +853,11 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
   of the cell padding and the header height itself. Whether `EventsTable` takes the tight one is a
   design call.
 
-- **Evaluate moving provenance down into `useWatchSubscription` (keyed on urql's operation key).** `useCacheDeltaWatch`'s provenance is a caller-derived string compared against server-echoed fields (`cacheID` + `apiVersion`/`resource` on `ClusterCachedDataObjectWatchFrame`). But one layer down, `useWatchSubscription` already computes `createRequest(query, variables).key` — which changes *exactly* when the watch's variables change, i.e. it is precisely `(cacheID)` for kinds/events and `(cacheID, apiVersion, resource)` for objects, derived automatically for any subscription. And that file already implements this same tag-fold-mask pattern for the sibling dimension (`generation`, for reconnects). **Fix:** make `Generational<Result>` carry `{ generation, key, result }` and gate both the reducer's fold and the exposed-`data` mask on `key` as well — then `currentProvenance`, `DeltaFrame.provenance`, `joinProvenance`, *and* the `apiVersion`/`resource` schema echo fields all disappear, and every future keyed watch gets staleness protection for free instead of re-spelling it. **Weigh first:** server-echoed provenance additionally defends against a genuinely *mis-routed* frame (a sidecar/host-bridge multiplexing bug), which a client-side key cannot — nothing currently claims that as a motivation, so if it *is* wanted, say so where the fields are defined, since it's the only thing justifying the schema surface. Also note the current design's failure mode is silent: a mismatch between the two hand-spelled provenance strings drops every frame with no type-level protection.
+- **Evaluate moving provenance down into `useFoldedSubscription` (keyed on urql's operation key).** `useCacheCollectionWatch`'s provenance is a caller-derived string compared against server-echoed fields (`cacheID` + `apiVersion`/`resource` on `ClusterCachedDataObjectCollectionWatchFrame`). But one layer down, `useFoldedSubscription` already computes `createRequest(query, variables).key` — which changes *exactly* when the watch's variables change, i.e. it is precisely `(cacheID)` for kinds/events and `(cacheID, apiVersion, resource)` for objects, derived automatically for any subscription. And that file already implements this same tag-fold-mask pattern for the sibling dimension (`generation`, for reconnects). **Fix:** make `Generational<Result>` carry `{ generation, key, result }` and gate both the reducer's fold and the exposed-`data` mask on `key` as well — then `currentProvenance`, `DeltaFrame.provenance`, `joinProvenance`, *and* the `apiVersion`/`resource` schema echo fields all disappear, and every future keyed watch gets staleness protection for free instead of re-spelling it. **Weigh first:** server-echoed provenance additionally defends against a genuinely *mis-routed* frame (a sidecar/host-bridge multiplexing bug), which a client-side key cannot — nothing currently claims that as a motivation, so if it *is* wanted, say so where the fields are defined, since it's the only thing justifying the schema surface. Also note the current design's failure mode is silent: a mismatch between the two hand-spelled provenance strings drops every frame with no type-level protection.
 
-- **Extract a shared delta-watch test harness; mock `useActiveCluster` instead of its inputs.** `cluster-cached-data-events.test.tsx`, `cluster-cached-data-objects.test.tsx`, and `dashboard-nav.test.tsx` each carry a near-identical block: a `vi.hoisted` `useWatchSubscription` stand-in with `statusState`/`pushReset`, a **re-implementation of the real `applyChange`** inside `vi.mock('@/lib/clusters')`, a `clusterFixture(hasCache, cacheId, serverUid)`, `pushFrame`, and the same `beforeEach`. Two costs: the fake `applyChange` is a second implementation of `src/lib/clusters.tsx`'s real one and can drift from it while tests still pass; and each file still mocks the **pre-refactor** seams (`clusters` + `active-kube-context`) when `useActiveCluster()` is now exactly the seam they want — mocking it deletes `clusterFixture` and the `active-kube-context` mock from all three. The provenance straggler/swap cases are now covered once in `use-cache-delta-watch.test.tsx`; the copies in the events and objects suites can go.
+- **Extract a shared collection-watch test harness; mock `useActiveCluster` instead of its inputs.** `cluster-cached-data-events.test.tsx`, `cluster-cached-data-objects.test.tsx`, and `dashboard-nav.test.tsx` each carry a near-identical block: a `vi.hoisted` `useFoldedSubscription` stand-in with `statusState`/`pushReset`, a **re-implementation of the real `collectionWatchReducer`** inside `vi.mock('@/lib/clusters')`, a `clusterFixture(hasCache, cacheId, serverUid)`, `pushFrame`, and the same `beforeEach`. Two costs: the fake `applyChange` is a second implementation of `src/lib/clusters.tsx`'s real one and can drift from it while tests still pass; and each file still mocks the **pre-refactor** seams (`clusters` + `active-kube-context`) when `useActiveCluster()` is now exactly the seam they want — mocking it deletes `clusterFixture` and the `active-kube-context` mock from all three. The provenance straggler/swap cases are now covered once in `use-cache-collection-watch.test.tsx`; the copies in the events and objects suites can go.
 
-- **A component is placed where it is to dodge a transport gap.** urql shares one operation between identical subscribers and its replay is query-only, so a second subscriber to a live subscription sees nothing until the next frame. The panel works around it by structure — hoisting `useCacheContents` to `ClusterRow` — enforced only by a long comment. **Cost:** component placement is load-bearing and silently re-breakable by any future consumer. **Fix:** put replay in the layer that owns the connection — have `subscribe-exchange.ts`/`useWatchSubscription` keep the latest value per `operation.key` and hand it to a late subscriber on attach.
+- **A component is placed where it is to dodge a transport gap.** urql shares one operation between identical subscribers and its replay is query-only, so a second subscriber to a live subscription sees nothing until the next frame. The panel works around it by structure — hoisting `useClusterCacheStatsStateWatch` to `ClusterRow` — enforced only by a long comment. **Cost:** component placement is load-bearing and silently re-breakable by any future consumer. **Fix:** put replay in the layer that owns the connection — have `subscribe-exchange.ts`/`useFoldedSubscription` keep the latest value per `operation.key` and hand it to a late subscriber on attach.
 
 - **`clusters.tsx`'s join memo rebuilds every cluster on every health frame.** The memo depends on `healthMap`, so a sync-health frame (re-emitted per changed cache on a periodic tick) produces new identities for *all* clusters and *all* joined caches, invalidating every downstream memo keyed on them; the cache lookup inside is a linear `caches.find` per cluster on top. **Fix:** build a `Map<clusterID, cache>` once, and split the join — memoize cluster+cache on `[clusterMap, cacheMap]` only, then attach `health` per row in a child subscribing to just its cache's entry, so one moved cache re-renders one row.
 
@@ -857,7 +867,7 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
 
 - **Investigate consolidating the small `src/lib` modules into a shared `util.ts`.** `src/lib` has grown a tail of very small files — `gvr.ts` (27 lines), `platform.ts` (31), `dashboard-nav.tsx` (32), `active-cluster.tsx` (42), `error-bus.ts` (50), `window-maximized.ts` (58), `active-kube-context.tsx` (60) — and the per-file navigation/import overhead is starting to outweigh the separation. **The distinction to make first, before moving anything:** most of these are *not* generic utilities, they're cohesive domain modules that happen to be short — `active-cluster.tsx`, `dashboard-nav.tsx`, `active-kube-context.tsx`, `connection-status.tsx` are React hooks/providers with a clear single responsibility and their own consumers, and folding those into a grab-bag would trade a real boundary for a line count. The genuine candidates are the **pure, dependency-free helpers**: `gvr.ts` (a type + one key function) and `platform.ts` (sync `isMacOS()`/`isLinux()` UA checks); `window-maximized.ts` and `error-bus.ts` are borderline. **Tradeoffs to weigh:** a shared `util.ts` is a magnet — it accretes unrelated helpers, blurs ownership, and (if it ends up importing React/urql/domain modules) can create import cycles that the current leaf files structurally can't; against that, a dozen 30-line files means more files to open to follow one flow. **Output:** either a small `util.ts` holding only the pure leaf helpers (with a rule for what may go in), or a decision to leave the split as-is and treat file count as acceptable — recorded either way so this doesn't get re-litigated.
 
-- **Investigate urql caching — are we using it correctly?** We've never audited how the urql client is configured (`src/lib/graphql/client.ts`) w.r.t. caching. Confirm which cache is in play (the default **document cache** vs. `@urql/exchange-graphcache`) and whether it fits our access patterns: queries/mutations over Tauri IPC (`invoke-fetch.ts`), and the many delta-watch subscriptions that maintain their own reduced state via `useWatchSubscription`. Questions to answer: does the document cache help or just add staleness for our mostly-subscription data; are mutations correctly invalidating/refetching the right queries (e.g. cluster enable/sync toggles vs. `clustersWatch`); is `requestPolicy` set intentionally; and would normalized caching (graphcache) actually buy us anything given watches already own the live state. Output: a short note on the current behavior + whether to change the exchange pipeline or leave it.
+- **Investigate urql caching — are we using it correctly?** We've never audited how the urql client is configured (`src/lib/graphql/client.ts`) w.r.t. caching. Confirm which cache is in play (the default **document cache** vs. `@urql/exchange-graphcache`) and whether it fits our access patterns: queries/mutations over Tauri IPC (`invoke-fetch.ts`), and the many subscriptions that maintain their own reduced state via `useFoldedSubscription`. Questions to answer: does the document cache help or just add staleness for our mostly-subscription data; are mutations correctly invalidating/refetching the right queries (e.g. cluster enable/sync toggles vs. `clusterCollectionWatch`); is `requestPolicy` set intentionally; and would normalized caching (graphcache) actually buy us anything given watches already own the live state. Output: a short note on the current behavior + whether to change the exchange pipeline or leave it.
 
 - **Tabs would collide on the history ceiling.** `kstack:history-forward-ceiling` (`history-nav.tsx`) is
   one key in `sessionStorage`, correct while a window is one webview: each webview has its own store,
@@ -870,24 +880,13 @@ Pending work across the three parts of the app. Grouped by area; detailed items 
 
 - **Startup URLs don't reference the active kube context.** A fresh window lands on a bare `/chat` (`index.tsx` redirects `/` → `DEFAULT_ROUTE` with no search); `useActiveKubeContext` resolves the context by *falling back* to `kubeConfig.currentContext` but only *writes* `?kubeContext=` on an explicit pick. Consequence: the landing URL isn't self-describing or deep-linkable until the user interacts, and two windows on different default-resolved contexts look identical in the URL. Fix: seed `kubeContext` from the resolved current-context at boot (e.g. `index.tsx` redirect or an `_app` `beforeLoad`). Catch: at `beforeLoad` the clusters stream may not have delivered its first frame, so current-context isn't known synchronously — either accept a sometimes-omitted param or resolve+write once after the first frame lands.
 
-- **The memory button streams every memory to pulse on a save.** `MemoryButton`
-  (`context-omnibox/omnibox.tsx`) needs two facts: whether the cluster sees any memory, and when one is
-  saved. It reads both off `useMemories`, so every webview holds the full `memoriesWatch` stream,
-  names and bodies included, whether or not the memory popover is open. That is cheap today: each
-  scope is capped at `ScopeBudget` (4 KiB), so a webview's snapshot is about 8 KiB and a save one
-  memory. **Explore:** a gauge carrying only a count and a save counter for the cluster and every
-  cluster, read by a hook of its own, with the full watch opened by the popover alone. **Weigh:** the
-  gauge must stay current through deletes and moves between scopes, a second notion of "a save" in
-  the sidecar beside the watch's own diff, and a second subscription while the dialog is open.
-  **Trigger:** `ScopeBudget` or `BodyMax` growing enough that the stream's size shows.
-
 - **Consider holding the window's watches in Jotai atoms.** `ClustersProvider` (`src/lib/clusters.tsx`)
   and `ModelsProvider` (`src/lib/models.tsx`) each hold watches for the whole window in a provider
   mounted in `__root.tsx`, and each window-wide watch adds another provider to that stack. Each
   provider's value is one context, so a reader re-renders on any change to that value. **Explore:**
   one atom per watch, opened the first time something reads it, with derived atoms for the joins
-  (caches onto clusters, the health gauge onto caches) so a reader re-renders only for what it reads.
-  **Weigh:** a new dependency, and fitting `useWatchSubscription`'s generation gate and batching into
+  (caches onto clusters, the health keyed state watch onto caches) so a reader re-renders only for what it reads.
+  **Weigh:** a new dependency, and fitting `useFoldedSubscription`'s generation gate and batching into
   an atom's lifecycle. A late reader must still get the snapshot, which a provider guarantees today.
   Tests that mock `useClusters` or `useModels` would need a store instead.
 
@@ -914,12 +913,29 @@ A risk we decide to accept is recorded as a **By decision** row in
 [`security-model.md`](security-model.md), each linking the ADR that accepted it — so an accepted
 risk stays distinguishable from an unnoticed one, and is not repeated here.
 
+- **Learn a static-key AWS login's account from STS (medium; sidecar owner).** With static
+  keys the SDK gives no account id, so `awsproxy` decides every change as an unknown account's
+  (each asks) and sends no `X-Amz-Expected-Bucket-Owner`; a bucket changing hands within the
+  bucket list's minute is read unasked. Ask `GetCallerIdentity` once per access key and use its
+  account wherever `accountOf` reads one
+  ([#1224](https://github.com/kstackhq/kstack/issues/1224)).
+
 - **Verify the installer `kstack app` downloads before running it (high; CLI owner).**
   `cli/internal/desktop` fetches the newest desktop release's file from GitHub over HTTPS and
   installs it with no check of the release's `SHA256SUMS.asc`. On Linux the unsigned package
   installs as root through `sudo`, so whoever can attach a file to a release controls the
   machine. Check the file against `SHA256SUMS` and that file's signature before installing, and
   record the protection in [`security-model.md`](security-model.md).
+
+- **Refuse a macOS directory whose ACL grants another account write (low; host owner).**
+  `src-tauri/src/paths.rs` makes each of Kstack's directories owner-only by its mode bits: it
+  sets 0700 (`ensure_data_dir`), or leaves the config directory and the app folder alone when
+  they already have it (`is_owner_only_dir`). On macOS an extended ACL is apart from the mode, so
+  an existing directory carrying one that grants another account write keeps it at 0700, and its
+  entries stay replaceable. Adding the ACL needs write access to the user's own
+  `~/Library/Application Support` first. Linux is not exposed: a POSIX ACL's mask is the group
+  bits, which 0700 clears. Read the ACL and refuse or strip a granting entry, and record the
+  protection in [`security-model.md`](security-model.md).
 
 - **Decide what to do about colour that hides a log line from the eye (low; logs owner).** A
   kept SGR sequence can set a foreground that matches its background, or the theme's own
@@ -929,15 +945,29 @@ risk stays distinguishable from an unnoticed one, and is not repeated here.
   `background-color` leaves the theme-matching foreground open; a contrast floor on every kept
   colour would close it. Either land one or accept it as a **By decision** row with an ADR.
 
-- **Compile the sandbox's rules in the disk's spelling (medium; sandbox owner).** `Policy.rules`,
-  `Check` and `Outside` (`sidecar/internal/run/sandbox/policy.go`) compare paths by text after
-  following links, and a link's text keeps its own capitalization. On a case-insensitive volume a
-  link into Kstack's directories, or one that is a root, a subfolder or a never-readable path,
-  can resolve to a spelling the disk does not use. A read grant on the target's parent, which
-  Settings takes in the disk's spelling, then overlaps no Deny by text, so the Deny is left out
-  and a sandboxed run reads the files. Compare `sandbox.Spelled` paths in all three, pin it with
-  a macOS test, and measure the listing it adds to each run.
+- **Let a link lead a Windows layout folder out of the profile (low; sidecar and host owners).**
+  A layout folder a link leads elsewhere must resolve inside the user profile, whose ACL keeps
+  it private
+  ([ADR](adr/2026-11-24-follow-a-link-to-a-kstack-folder-once-at-start-and-refuse-one-below-it.md)).
+  A junction to another drive fails the start until Kstack sets an ACL on such a folder itself.
 
+- **Check who can write the folders above Kstack's own (low; sidecar owner).** Kstack assumes
+  every folder on the path to a layout folder, and to a link's target, is writable only by the
+  user or root, and checks only the Unix runtime folder. A root under a folder another account
+  can write lets that account repoint a link Kstack follows.
+
+- **Measure what a run's check costs (easy; sandbox owner).** A run's check names each rule path
+  as the kernel does (`Policy.compile`, `sidecar/internal/run/sandbox/policy.go`): Linux follows
+  its links, macOS asks the kernel for its full path, and the check for a folder named two ways
+  looks up its ancestors' file identities. Benchmark it by rule count, path depth, shared
+  ancestors and lookup latency before proposing a cache
+  ([#1150](https://github.com/kstackhq/kstack/issues/1150)).
+- **Pin path comparison on a Linux mount that folds names (low; sandbox owner).** Paths are
+  compared as files (`realpath.Under`), and a policy naming one folder two ways is refused
+  (`aliased`, `sidecar/internal/run/sandbox/policy.go`), but no test mounts a folding filesystem
+  (vfat, a casefold directory): the Linux tests stand a hard link and a fake in for one. Run the
+  sandbox suite on such a mount in CI, and pin there that `filterPath`
+  (`sidecar/internal/services/settings/filter.go`) drops a second spelling of a `PATH` folder.
 - **Audit what secrets a sandboxed read still passes (medium; sandbox owner).** Redaction covers
   a Secret's values, `last-applied-configuration`, and a helm release's values and manifest
   Secrets. Check what else carries a secret to the model: env values and ConfigMaps; a helm
@@ -1127,11 +1157,11 @@ risk stays distinguishable from an unnoticed one, and is not repeated here.
   Wanted once a cloud platform's users approve the same change often: a cloud platform's own rules,
   and a read-only mode among them.
 
-- **Draw each cloud platform's switch in Settings.** `sandboxCloudAccess` and
+- **Draw each cloud platform's switch in Settings.** `sandboxCloudAccessGet` and
   `sandboxCloudAccessSet` are served, and nothing draws them: the switches wait for the new settings
   panel. Each is on until the user turns it off
-  ([ADR](adr/2026-11-18-every-cloud-platform-is-on-until-the-user-turns-it-off.md)), so today off is
-  a hand edit of `settings.json`. Each row says, for the named cloud platform: sandboxed commands
+  ([ADR](adr/2026-11-18-every-cloud-platform-is-on-until-the-user-turns-it-off.md)), so today only
+  a `sandboxCloudAccessSet` call turns one off. Each row says, for the named cloud platform: sandboxed commands
   read your account without asking; what they read is sent to the model's provider; with network on
   a command can send it anywhere; a change asks first; nothing that answers a credential works.
   Then one line of the cloud platform's own, held by the webview beside its name. AWS's line: *An

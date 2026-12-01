@@ -20,10 +20,10 @@ import type { CacheContents } from '@/lib/cluster-diagnostics';
 import type { Cluster } from '@/lib/clusters';
 import { clusterRecord } from '@/test-utils';
 
-const { state, mutations, useCacheContents } = vi.hoisted(() => ({
+const { state, mutations, useClusterCacheStatsStateWatch } = vi.hoisted(() => ({
   state: { clusters: null } as { clusters: Cluster[] | null },
   mutations: {} as Record<string, Mock<(variables: unknown) => Promise<unknown>>>,
-  useCacheContents: vi.fn(),
+  useClusterCacheStatsStateWatch: vi.fn(),
 }));
 vi.mock('urql', () => ({
   useQuery: vi.fn(),
@@ -38,7 +38,7 @@ vi.mock('@/lib/clusters', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/clusters')>()),
   useClusters: () => ({ clusters: state.clusters, connected: true }),
 }));
-vi.mock('@/lib/cluster-diagnostics', () => ({ useCacheContents }));
+vi.mock('@/lib/cluster-diagnostics', () => ({ useClusterCacheStatsStateWatch }));
 
 const { ClustersSettings } = await import('./clusters');
 
@@ -47,6 +47,7 @@ type Row = {
   name?: string;
   enabled?: boolean;
   syncEnabled?: boolean;
+  isDefault?: boolean;
   present?: boolean;
   server?: string | null;
   user?: string;
@@ -59,6 +60,7 @@ function cluster({
   name = '',
   enabled = true,
   syncEnabled = true,
+  isDefault = false,
   present = true,
   server = `https://${context}.example:6443`,
   user = `${context}-user`,
@@ -68,7 +70,7 @@ function cluster({
   const kubeconfig = c.status.source.kubeconfig!;
   return {
     ...c,
-    spec: { ...c.spec, name, enabled, syncEnabled },
+    spec: { ...c.spec, name, enabled, syncEnabled, isDefault },
     status: {
       ...c.status,
       source: {
@@ -97,7 +99,7 @@ const ON_DISK: CacheContents = {
 beforeEach(() => {
   vi.clearAllMocks();
   state.clusters = null;
-  useCacheContents.mockReturnValue(ON_DISK);
+  useClusterCacheStatsStateWatch.mockReturnValue(ON_DISK);
 });
 
 const group = (name: string) => screen.getByRole('group', { name });
@@ -208,9 +210,23 @@ describe('ClustersSettings', () => {
     expect(within(paused).getByText('paused')).toHaveClass('text-popover-foreground');
   });
 
+  it("marks the default's row alone, an archived one too", () => {
+    state.clusters = [
+      cluster({ context: 'prod', isDefault: true }),
+      cluster({ context: 'staging' }),
+      cluster({ context: 'old', present: false, isDefault: true }),
+    ];
+    render(<ClustersSettings />);
+
+    const [prod, staging] = within(group('Kubeconfig')).getAllByRole('listitem');
+    expect(within(prod).getByText('Default')).toBeInTheDocument();
+    expect(within(staging).queryByText('Default')).toBeNull();
+    expect(within(within(group('Archived')).getByRole('listitem')).getByText('Default')).toBeInTheDocument();
+  });
+
   it("shows the cache's size, and a dash with no cache or nothing on disk", () => {
     state.clusters = [cluster({ context: 'a' }), cluster({ context: 'b', cache: false }), cluster({ context: 'c' })];
-    useCacheContents.mockImplementation((_id: string, cacheID: string) =>
+    useClusterCacheStatsStateWatch.mockImplementation((_id: string, cacheID: string) =>
       cacheID === 'cache-c' ? { ...ON_DISK, exists: false } : ON_DISK,
     );
     render(<ClustersSettings />);
@@ -219,14 +235,14 @@ describe('ClustersSettings', () => {
       .getAllByRole('listitem')
       .map((r) => r.querySelector('[data-slot="size"]')?.textContent);
     expect(sizes).toEqual(['1.5 MB', '—', '—']);
-    expect(useCacheContents).toHaveBeenCalledWith('id-a', 'cache-a', false);
+    expect(useClusterCacheStatsStateWatch).toHaveBeenCalledWith('id-a', 'cache-a', false);
     // With no cache there is nothing to watch.
-    expect(useCacheContents).toHaveBeenCalledWith('id-b', '', true);
+    expect(useClusterCacheStatsStateWatch).toHaveBeenCalledWith('id-b', '', true);
   });
 
   it('shows a dash until the cache stats answer', () => {
     state.clusters = [cluster({ context: 'a' })];
-    useCacheContents.mockReturnValue(null);
+    useClusterCacheStatsStateWatch.mockReturnValue(null);
     render(<ClustersSettings />);
     expect(screen.getByRole('listitem').querySelector('[data-slot="size"]')).toHaveTextContent('—');
   });
@@ -251,10 +267,14 @@ describe('ClustersSettings', () => {
       render(<ClustersSettings />);
 
       const { user, items } = await openMenu('prod');
-      expect(items()).toEqual(['Pause syncing', 'Disable', 'Reset cache']);
+      expect(items()).toEqual(['Set as default', 'Pause syncing', 'Disable', 'Reset cache']);
       expect(within(screen.getByRole('menu')).getByRole('separator')).toBeInTheDocument();
 
-      await user.click(screen.getByRole('menuitem', { name: 'Pause syncing' }));
+      await user.click(screen.getByRole('menuitem', { name: 'Set as default' }));
+      expect(mutations.ClusterDefaultSet).toHaveBeenCalledWith({ id: 'id-prod', isDefault: true });
+
+      await user.click(screen.getByRole('button', { name: 'Actions for prod' }));
+      await user.click(await screen.findByRole('menuitem', { name: 'Pause syncing' }));
       expect(mutations.ClusterSyncEnabledSet).toHaveBeenCalledWith({ id: 'id-prod', syncEnabled: false });
 
       await user.click(screen.getByRole('button', { name: 'Actions for prod' }));
@@ -264,6 +284,15 @@ describe('ClustersSettings', () => {
       await user.click(screen.getByRole('button', { name: 'Actions for prod' }));
       await user.click(await screen.findByRole('menuitem', { name: 'Reset cache' }));
       expect(mutations.ClusterCacheClear).toHaveBeenCalledWith({ id: 'cache-prod' });
+    });
+
+    it("offers Remove as default on the default's row", async () => {
+      state.clusters = [cluster({ context: 'prod', isDefault: true })];
+      render(<ClustersSettings />);
+
+      const { user } = await openMenu('prod');
+      await user.click(screen.getByRole('menuitem', { name: 'Remove as default' }));
+      expect(mutations.ClusterDefaultSet).toHaveBeenCalledWith({ id: 'id-prod', isDefault: false });
     });
 
     it('offers Resume on a paused row', async () => {
@@ -290,7 +319,7 @@ describe('ClustersSettings', () => {
       ['nothing on disk', {}, { ...ON_DISK, exists: false }],
     ])('disables Reset cache with %s', async (_, row, contents) => {
       state.clusters = [cluster({ context: 'prod', ...row })];
-      useCacheContents.mockReturnValue(contents);
+      useClusterCacheStatsStateWatch.mockReturnValue(contents);
       render(<ClustersSettings />);
 
       await openMenu('prod');

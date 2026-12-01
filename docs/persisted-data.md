@@ -9,7 +9,9 @@ schema changes only by a new migration](adr/2026-11-08-a-shipped-schema-changes-
 **A change to a persisted format updates its row here in the same commit.**
 
 `desktop/v0.0.1` is the first release. Every format it wrote is shipped: a build has to read it
-from now on.
+from now on. Two are the exception, dropped without an import by the maintainer's decision:
+`<data>/settings.json`, left on disk unread, and `app.db`'s `chat_grants` table
+([ADR](adr/2026-11-24-settings-are-rows-in-app-db.md)).
 
 ## Policy
 
@@ -40,7 +42,7 @@ Each kind of change has one shape. The tests named here are what fails when it i
 - **A JSON column**: rides `app.db`'s version, so the change is an `app.db` migration using
   SQLite's JSON functions. A rewrite SQL cannot express has no path yet (below). A new key a
   row may lack, read as its zero value, needs none: no stored row changes.
-- **A preference** (`settings.json`): a field's layout change bumps `schemaVersion` and upgrades
+- **A preference** (`host.json`): a field's layout change bumps `schemaVersion` and upgrades
   in the reader. A file a build cannot parse reads as defaults and its next write replaces it, so
   a new choice for a setting is a new field, never a new value of an old one.
 - **A disposable store**: no migration. A renamed `localStorage` key needs nothing; a renamed
@@ -62,17 +64,23 @@ Adding the mechanism is in [`TODO.md`](TODO.md), *Sidecar (Go)*.
 
 | Root | Resolved by | Holds |
 | --- | --- | --- |
-| `<data>` | `paths.rs` `app_data_dir`: `local_data_dir`/`<leaf>` | what a user would lose |
-| `<cache>` | `paths.rs` `app_cache_dir`: `cache_dir`/`<leaf>`; `<data>/cache` on Windows | the cluster and log caches |
-| `<config>` | `paths.rs` `app_config_dir`: `config_dir`/`<leaf>`; `<data>` on macOS | `host.json` |
-| `<state>` | `paths.rs` `app_state_dir`: `$XDG_STATE_HOME` (else `~/.local/state`)/`<leaf>` on Linux; `<data>` elsewhere | the window state, and on Linux the logs, in `logs/` |
-| OS keyring | service `<service>`: `Kstack` (`Kstack-dev` in debug; `KEYCHAIN_SERVICE` in `src-tauri/src/services/sidecar/service.rs`) | the Kstack account's, the ChatGPT plan's and the Google account's refresh tokens, the OpenRouter connector's key, the AWS connector's session, the saved provider API keys |
+| `<data>` | the sidecar's `layout.Of`, made by `app.ResolveFolders` | what a user would lose |
+| `<cache>` | the sidecar's `layout.Of`, made by `app.ResolveFolders` | the cluster and log caches |
+| `<config>` | `paths.rs` `Folders::make` | `host.json` |
+| `<state>` | `paths.rs` `Folders::make` | the window state, and on Linux and Windows the logs, in `logs/` |
+| OS keyring | service `<service>`: `Kstack` (`Kstack-dev` in debug; `KEYCHAIN_SERVICE` in `src-tauri/src/services/sidecar/service.rs`, and a sidecar run with `--dev` and no `--keychain-service`) | the Kstack account's, the ChatGPT plan's and the Google account's refresh tokens, the OpenRouter connector's key, the AWS connector's session, the saved provider API keys |
 | Webview storage | the webview's profile: `<state>/webview` on Linux and Windows (`paths.rs` `webview_dir`), WKWebView's own under the bundle id on macOS | `localStorage` under `kstack:*`, split by origin |
 
-`<leaf>` is `kstack` (`kstack-dev` in debug) on Linux and `Kstack` (`Kstack-dev`) elsewhere. The
+Each resolves through `paths.rs` `layout` and the sidecar's `layout.Of`, which `sidecar/internal/app/layout/testdata/layouts.json` holds to one answer, and which give every kind its own folder on every platform:
+none is another's, and none sits inside another's. On Linux that holds for the default XDG roots. An override can undo it: two roots set to one
+directory give their kinds one `kstack` folder, and a root set inside another's `kstack` folder
+puts its kind inside the other's. Each platform's folders are listed below. The
+leaf is `kstack` (`kstack-dev` in debug) on Linux and `Kstack` (`Kstack-dev`) elsewhere. The
 caches live under `<cache>` because the OS may reclaim that root; they are still durable, since they
 hold history the cluster no longer has. `make clean-data` clears the dev build's `<data>`, `<cache>`,
-`<config>` and `<state>`, and with `<state>` its webview profile on Linux and Windows.
+`<config>` and `<state>`, with `<state>` its webview profile on Linux and Windows, on macOS and
+Windows the app folder that holds them, on Windows the `%APPDATA%\Kstack-dev` folder that holds
+the config, and on macOS the logs.
 
 A dev build and a release never read each other's keyring entries or webview storage. The keyring
 entries sit under different services. `localStorage` is per origin: a dev build loads
@@ -90,7 +98,7 @@ is the doc comment on `paths` in `sidecar/internal/app/paths.go`.
 
 | Path | Kind | Holds |
 | --- | --- | --- |
-| `~/.local/share/kstack/` | `<data>` | `app.db`, `beehive.db`, `settings.json`, `chats/`, `monitor/`, `sidecar.lock` |
+| `~/.local/share/kstack/` | `<data>` | `app.db`, `beehive.db`, `chats/`, `monitor/`, `sidecar.lock` |
 | `~/.cache/kstack/` | `<cache>` | `kube/`, `logs/` (the log cache), `kubectl/`, `tmp/` |
 | `~/.config/kstack/` | `<config>` | `host.json` |
 | `~/.local/state/kstack/` | `<state>` | `window-state.json` |
@@ -102,7 +110,9 @@ is the doc comment on `paths` in `sidecar/internal/app/paths.go`.
 
 | Path | Kind | Holds |
 | --- | --- | --- |
-| `~/Library/Application Support/Kstack/` | `<data>`, `<config>`, `<state>` | `app.db`, `beehive.db`, `settings.json`, `chats/`, `monitor/`, `sidecar.lock`, `host.json`, `window-state.json` |
+| `~/Library/Application Support/Kstack/data/` | `<data>` | `app.db`, `beehive.db`, `chats/`, `monitor/`, `sidecar.lock` |
+| `~/Library/Application Support/Kstack/config/` | `<config>` | `host.json` |
+| `~/Library/Application Support/Kstack/state/` | `<state>` | `window-state.json` |
 | `~/Library/Caches/Kstack/` | `<cache>` | `kube/`, `logs/` (the log cache), `kubectl/`, `tmp/` |
 | `~/Library/Logs/Kstack/` | logs | `main.log`, `webview.log`, `sidecar.log` |
 | `$TMPDIR/kstack-<uid>/` | `<runtime>` | the IPC socket, `shell/`, `runs/` |
@@ -112,31 +122,36 @@ is the doc comment on `paths` in `sidecar/internal/app/paths.go`.
 
 | Path | Kind | Holds |
 | --- | --- | --- |
-| `%LOCALAPPDATA%\Kstack\` | `<data>`, `<state>` | `app.db`, `beehive.db`, `settings.json`, `chats\`, `monitor\`, `sidecar.lock`, `window-state.json` |
+| `%LOCALAPPDATA%\Kstack\data\` | `<data>` | `app.db`, `beehive.db`, `chats\`, `monitor\`, `sidecar.lock` |
 | `%LOCALAPPDATA%\Kstack\cache\` | `<cache>` | `kube\`, `logs\` (the log cache), `kubectl\`, `tmp\` |
-| `%LOCALAPPDATA%\Kstack\logs\` | logs | `main.log`, `webview.log`, `sidecar.log` |
+| `%LOCALAPPDATA%\Kstack\state\` | `<state>` | `window-state.json` |
+| `%LOCALAPPDATA%\Kstack\state\logs\` | logs | `main.log`, `webview.log`, `sidecar.log` |
+| `%LOCALAPPDATA%\Kstack\state\webview\` | webview profile | `localStorage`, in WebView2's `EBWebView\` |
 | `%LOCALAPPDATA%\Kstack\run\` | `<runtime>` | `shell\`, `runs\`; the IPC endpoint is a named pipe |
-| `%LOCALAPPDATA%\Kstack\webview\` | webview profile | `localStorage`, in WebView2's `EBWebView\` |
-| `%APPDATA%\Kstack\` | `<config>` | `host.json` |
+| `%APPDATA%\Kstack\config\` | `<config>` | `host.json` |
 
 ## Register
 
 | Format | Where | Owner | Class | Version stamp | Forward path | Newer file | Pinned by |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| App DB | `<data>/app.db` | `internal/appdb` | durable | `sqlitemigrate` | SQL migrations | refused; the sidecar does not start and the start screen names the file | `appdb` `TestAShippedMigrationIsNeverEdited`, `TestOpenRefusesANewerFile`; the message: `TestANewerAppDBFailsTheBuildNamingTheVersions`, `TestRunFailsWhenTheAppCannotBeComposed`, `wait_ready_returns_the_sidecars_reason` |
-| App DB JSON columns | `app.db`: message content blocks, server-tool counts, tool-call input and error, `ActionRequest` (its `cloud` and its action's `target` optional, a row with neither the cluster's), watch result | `agent/chat`, `tools` | durable | rides `app.db`'s | an `app.db` migration | with `app.db` | with `app.db` |
+| App DB | `<data>/app.db` | `internal/appdb` | durable | `sqlitemigrate` | SQL migrations | refused; the sidecar does not start and the start screen names the file | `appdb` `TestAShippedMigrationIsNeverEdited`, `TestOpenRefusesANewerFile`, `TestMigration0007AddsTheClusterDefault`; the message: `TestANewerAppDBFailsTheBuildNamingTheVersions`, `TestRunFailsWhenTheAppCannotBeComposed`, `wait_ready_returns_the_sidecars_reason` |
+| App DB JSON columns | `app.db`: message content blocks, server-tool counts, tool-call input and error, `ActionRequest` (its `cloud` optional; its action's keys `principal`, `target`, `scope`, `accountName`, `service`, `operation`, `resource`, `name`, `accessLevel` by name, `confined`, `once`, `spans`, `summary` and `dryRun`), watch result | `agent/chat`, `tools` | durable | rides `app.db`'s | an `app.db` migration | with `app.db` | `TestMigration0006AddsTheSettingsTables`, `TestACloudRequestRoundTripsAsJSON`, `TestClusterWritesReadOldRowsTheSame` |
 | Control-plane store | `<data>/beehive.db` | `github.com/amorey/beehive/sqlite` | durable | beehive's own runner | beehive's migrations, taken by a module bump | refused; the sidecar does not start and the start screen names the file | beehive's `internal/sqlitemigrate` tests; the message: `TestANewerBeehiveDBFailsTheServiceSayingSo`, `TestRunFailsWhenTheAppCannotBeComposed`, `wait_ready_returns_the_sidecars_reason` |
 | Chat and monitor directories | `<data>/chats/<chat id>/`, `<data>/monitor/<cluster id>/`: `results/`, `tasks/`, `workspace/`, `toolhome/` (each tool's caches and configuration, `gcloud`'s among them) | `agent/chat`, `tools` | durable | none | none yet: the layout only grows and the root never moves (*What cannot change yet*) | a path this build does not know is left alone | — |
 | Cluster cache | `<cache>/kube/<cache id>.db` | `kubestore` | durable | `sqlitemigrate` | SQL migrations | refused; the cache reports `StoreFailed` with the message and the rest of the app runs | `kubestore` `TestAShippedMigrationIsNeverEdited`, `TestOpenRefusesANewerFile`, `TestMigration0002IndexesTheEventsByInvolvedNamespace` (`0002`); `kubesync` `TestArmReportsAStoreThatWillNotOpen` (any open failure reaches `StoreFailed`) |
 | Cluster cache `raw_json` | `kube/*.db` `objects.raw_json` | `kubestore/rawcodec.go` | durable | first byte (zlib `0x78`, JSON `{`) | a `kube/*.db` migration | with `kube/*.db` | `rawcodec_test.go` |
 | Log cache | `<cache>/logs/<cache id>.db` | `logstore` | durable | `sqlitemigrate` | SQL migrations | refused; `OpenOrCreate` returns the error to the caller | `logstore` `TestAShippedMigrationIsNeverEdited`, `TestOpenOrCreateRefusesANewerFile` |
-| Sidecar settings | `<data>/settings.json` | `lib/jsonsettings`, `services/settings` | preference | `schemaVersion` 1 | upgrade in `Open` (none written yet) | read; a write keeps its unknown keys and its version | `TestAWriteStampsTheVersion`, `TestAWriteKeepsTheKeysNoFieldNames` |
 | Host file | `<config>/host.json` | `src-tauri/src/host_file.rs` | preference | `schemaVersion` 1 | none | read; a write drops unknown fields and stamps 1 (accepted gap, ADR; #824) | `update_stamps_current_version` |
-| Window state | `<state>/window-state.json`: the main window's `x`, `y`, `width`, `height` in logical px (the unmaximized frame) and `maximized`; `make clean` and `make clean-data` delete the dev build's | `src-tauri/src/window_state.rs` | disposable (the window opens at its default size) | `schemaVersion` 1 | none | ignored, as is a file that does not parse; the next write replaces it | `the_file_is_stamped_with_its_schema_version`, `a_missing_corrupt_or_differently_stamped_file_reads_as_nothing` |
+| Window state | `<state>/window-state.json`: the main window's logical frame and `maximized`, and the log windows' last `width` and `height`; `make clean` and `make clean-data` delete the dev build's | `src-tauri/src/window_state.rs` | disposable (windows open at their default sizes) | `schemaVersion` 2 | version 1 is read as is, with no log size | unknown versions and invalid files are ignored, and the next write replaces them; a write keeps the other entry of a file it can read | `the_file_is_stamped_with_its_schema_version`, `a_version_one_main_frame_survives_a_log_size_write`, `each_entry_survives_a_write_of_the_other` |
 | Kstack sign-in token of `desktop/v0.0.1` | OS keyring, service `<service>`, account `auth-token`: the whole token as JSON | `services/connectors/kstackcloud` | disposable (sign in again) | none | deleted at every launch the keyring opens, never read | — | `TestNewDeletesTheOldEntry`, `TestAFailedDeleteOfTheOldEntryIsRetried`, `TestTheOldEntryIsDeletedOnlyFromAKeyringThatOpened` |
 | OAuth connections | `app.db` `oauth_connections`, a row per provider signed in to with OAuth: issued client id (NULL for a fixed client), subject, email, name, the session id its keyring entry must name; `provider_data` is one provider's own JSON (ChatGPT: `{"hostID"}`); no token | `internal/appdb` (migrations `0002`, `0003`), `services/connectors/internal/oauthconn/registration.go` | durable | rides `app.db`'s | an `app.db` migration | with `app.db` | `TestMigration0002AddsTheOAuthConnections`, `TestMigration0003AddsTheName`, `TestARegistrationRoundTrips`, `TestARegistrationLeavesOtherProvidersAlone` |
 | User's variables | `app.db` `env_vars`, a row per variable: name, value, target (sandbox, outside or both) and an optional cluster, in the order added; `tool_calls.env`, the variables a command outside the sandbox was shown | `internal/appdb` (migration `0004`), `services/envvars`, `agent/chat` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; a row the check refuses is listed with its reason and given to no command | `TestMigration0004AddsTheUsersVariables`, `TestARefusedRowIsListedWithItsReasonAndGivenToNoCommand` |
-| Tool settings | `app.db` `tool_settings`, a row per tool per scope overriding its default, on: the tool's name, an optional cluster (NULL for every cluster, the only scope written), `enabled` and `updated_at`; turning a tool back on keeps the row | `internal/appdb` (migration `0005`), `services/toolsettings`, `agent/chat` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; a row naming a tool this build or machine lacks, or turning off an always-on tool (TaskStop), is kept and ignored | `TestMigration0005AddsTheToolSettings`, `TestSetWritesOneRowPerToolAndKeepsIt`, `TestRowsOutsideTheListAreIgnored`, `TestAnAlwaysOnToolStaysOn` |
+| Single-value settings | `app.db` `settings`, a row per setting and scope the user has set: a dotted `key` (`sandbox.<platform>.enabled`, `sandbox.path`, `tools.<name>.enabled`), an optional cluster (NULL for every cluster; a cluster's goes with it), a `value` that is an integer, text, or NULL for the default chosen, and `created_at`, `updated_at`; no row is the default, and a row is never deleted but with its cluster | `internal/appdb` (migration `0006`, which dropped `tool_settings` without copying its rows), `services/settings`, `services/toolsettings`, `agent/chat` | durable | rides `app.db`'s | an `app.db` migration for the table; a new setting is an entry in `services/settings` and needs none | with `app.db`; a value Kstack cannot use reads as its entry's strictest value (a switch or a tool off) or its default, logged by key alone; a `PATH` it cannot use is listed with its refusal and starts no run; a row whose key no entry has is kept and ignored; a failed read is an error | `TestMigration0006AddsTheSettingsTables`, `TestASettingKstackCannotUseReadsItsStrictestOrDefault`, `TestASettingReadThatFailsIsAnError`, `TestASwitchValueKstackCannotUseIsOff`, `TestARowKstackCannotUseTurnsItsToolOff`, `TestARefusedPathSettingIsReadWithItsRefusal`, `TestAPathSettingThatIsNotTextIsReadWithItsRefusal`, `TestSetWritesOneRowPerToolAndKeepsIt`, `TestRowsOutsideTheListAreIgnored`, `TestAnAlwaysOnToolStaysOn` |
+| Permission rules | `app.db` `permission_rules`, a row per rule: effect, access level, principal and target by name or `*`, and the scope, service, operation and resource patterns, with `created_at` and `updated_at` (an edit keeps the id and moves `updated_at` alone); an always rule with `chat_id` NULL, a chat's with it set, gone with the chat; a Kubernetes rule whose scope is a cluster's id or starts with it and `/` goes with the cluster (a trigger on `clusters`) | `internal/appdb` (migration `0006`), `services/settings`, `agent/chat` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; the schema enumerates nothing, `settings.CheckRule` refuses on write what Go cannot apply, and a stored row it refuses reads as a refusal of every write and data read, logged by id | `TestMigration0006AddsTheSettingsTables`, `TestTheGoCheckRefusesWhatNoRuleMayHold`, `TestARowGoCannotReadDenies`, `TestARuleRoundTripsThroughItsRow`, `TestAnAlwaysRuleIsEditedInPlace`, `TestAChatsRuleRoundTripsThroughItsRow` |
+| Permission modes | `app.db` `permission_modes`, a row per target and account (`*` for the target's default): the mode by name and `created_at`, `updated_at`; a Kubernetes account's row goes with its cluster (the same trigger), a cloud account's stays until the user clears it | `internal/appdb` (migration `0006`), `services/settings` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; a mode Kstack cannot use reads as read-only; a failed read is an error, which a decision reads as read-only | `TestMigration0006AddsTheSettingsTables`, `TestAModeIsItsAccountsThenItsTargetsThenAsk`, `TestAModeKstackCannotUseIsReadOnly` |
+| Folder grants | `app.db` `folder_grants`, a row per granted folder, absolute and resolved, with its access (`read` or `write`); one per folder always (`chat_id` NULL) and one per folder in each chat, gone with the chat | `internal/appdb` (migration `0006`), `services/settings`, `agent/chat` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; a grant that fails its check on read is listed with its refusal and given to no run | `TestMigration0006AddsTheSettingsTables`, `TestAlwaysFolderGrantsAreGrantedChangedAndRevoked`, `TestAGrantIsListedWithItsRefusal` |
+| The login shell's last `PATH` | `app.db` `shell_path`, one row (`id` 1) once a read of the shell answered: its `PATH`, joined by `:` | `internal/appdb` (migration `0006`), `services/settings` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; a copy every run checks again, so no row is refused; a failed read is an error | `TestMigration0006AddsTheSettingsTables`, `TestTheShellPathRow`, `TestTheShellsPathOutlivesARestart` |
+| Registered executables | `app.db` `executables`, a row per program the user asked the probe to check: its `name`, `invocation` and `created_at`, read in the order added | `internal/appdb` (migration `0006`), `services/settings` | durable | rides `app.db`'s | an `app.db` migration | with `app.db`; a row `CheckExecutable` refuses is listed with its refusal and never probed, and a failed read is an error | `TestMigration0006AddsTheSettingsTables`, `TestARefusedExecutableIsListedWithItsReason` |
 | OAuth refresh tokens | OS keyring, service `<service>`, account `<provider>-refresh-token` (`chatgpt-refresh-token`, `kstack-cloud-refresh-token`, `google-refresh-token`): `{"v":1,"token","session"}` | `services/connectors/internal/oauthconn/keyring.go` | disposable (sign in again) | `v` 1 | a renamed entry deletes the old one | read as no session and deleted | `TestNewRestoresWhatTheStoresHold` |
 | OpenRouter key | OS keyring, service `<service>`, account `openrouter-api-key`: `{"v":1,"key"}` | `services/connectors/openrouter/keyring.go` | disposable (connect again; the old key stays live on OpenRouter) | `v` 1 | a renamed entry deletes the old one | a newer `v` is left in place; one that does not parse is deleted | `TestNewRestoresWhatTheKeyringHolds`, `TestANewerEntryIsLeft` |
 | Saved provider keys | OS keyring, service `<service>`, account `<id>-api-key` per keyed provider (`openrouter-saved-api-key` for OpenRouter): `{"v":1,"key"}` | `services/providercredentials/keyring.go` | disposable (save again; the key stays live at its vendor) | `v` 1 | a renamed entry deletes the old one | a newer `v` is left in place; one that does not parse is deleted | `TestTheAccountNames`, `TestNewRestoresWhatTheKeyringHolds`, `TestANewerEntryIsLeft` |

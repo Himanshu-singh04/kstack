@@ -44,6 +44,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kstackhq/kstack/sidecar/internal/agent/catalog"
+	"github.com/kstackhq/kstack/sidecar/internal/appdb"
+	"github.com/kstackhq/kstack/sidecar/internal/appdb/appdbtest"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/lifecycle"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/safe"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
@@ -65,7 +67,7 @@ import (
 // this test binary as both, through the machine's sandbox.
 func TestMain(m *testing.M) {
 	if code, ok := sandbox.Main(os.Args); ok {
-		os.Exit(code)
+		testutil.ExitHelper(code)
 	}
 	os.Exit(m.Run())
 }
@@ -150,35 +152,16 @@ func TestAppTakesTheSnapshotOnlyWhenAsked(t *testing.T) {
 	t.Setenv("SHELL", "")
 	t.Setenv("PATH", withBash)
 
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 	assert.False(t, slices.ContainsFunc(a.rt.parts, func(p lifecycle.Part) bool { return p.Name == "shell snapshot" }))
 
 	stubLaunch(t, loginshell.Result{}, &loginshell.Fault{Reason: "no shell", ExitCode: -1})
-	a, err = New(t.Context(), withDirs(t, Config{DataDir: t.TempDir(), RunLoginShell: true}))
+	a, err = New(t.Context(), withDirs(t, Config{RunLoginShell: true}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 	assert.Equal(t, len(a.rt.parts)-1, partIndex(t, a, "shell snapshot"))
-}
-
-// A directory the host did not make, as in a run without it, is made
-// owner-only.
-func TestNewMakesAMissingDirectoryOwnerOnly(t *testing.T) {
-	base := t.TempDir()
-	cfg := Config{
-		DataDir:    filepath.Join(base, "data"),
-		CacheDir:   filepath.Join(base, "cache"),
-		RuntimeDir: filepath.Join(base, "run"),
-	}
-	a, err := New(t.Context(), cfg)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, a.Close()) })
-	for _, dir := range []string{cfg.DataDir, cfg.CacheDir, cfg.RuntimeDir} {
-		info, err := os.Stat(dir)
-		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm(), dir)
-	}
 }
 
 // A sandboxed read of the chat's cluster runs as the model asks for it: no one
@@ -245,7 +228,7 @@ func TestTheSandboxConsoleReadsTheClusterAndChangesNothing(t *testing.T) {
 	raw := graphql(t, e.url, `mutation { folderGrant(path: "`+granted+`", write: false, duration: Always) { always { path } } }`)
 	require.NotContains(t, raw, `"errors"`, raw)
 
-	req, err := http.NewRequest(http.MethodPost, e.url+"/graphql", strings.NewReader(`{"query":"subscription { sandboxConsoleWatch { run { running output } } }"}`))
+	req, err := http.NewRequest(http.MethodPost, e.url+"/graphql", strings.NewReader(`{"query":"subscription { sandboxConsoleStateWatch { run { running output } } }"}`))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -279,7 +262,7 @@ func TestTheSandboxConsoleReadsTheClusterAndChangesNothing(t *testing.T) {
 						Running bool   `json:"running"`
 						Output  string `json:"output"`
 					} `json:"run"`
-				} `json:"sandboxConsoleWatch"`
+				} `json:"sandboxConsoleStateWatch"`
 			} `json:"data"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(testutil.Recv(t, frames, "a console frame")), &frame))
@@ -375,35 +358,58 @@ func TestASubagentsSandboxedCallRunsUnasked(t *testing.T) {
 	assert.Empty(t, row.approvalID)
 }
 
-// The PATH main read at launch is synced at Start, before the snapshot, on a
-// machine with a sandbox; with none read there is nothing to sync.
-func TestStartSyncsTheLaunchPath(t *testing.T) {
+// The PATH the launch read is stored at Start, before the snapshot, on a
+// machine with a sandbox, from the launch's one run of the shell; with none
+// read there is nothing to store.
+func TestTheLaunchRunsTheShellOnce(t *testing.T) {
 	requireSandbox(t)
 	t.Setenv("SHELL", "")
 	withBash := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(withBash, "bash"), []byte("#!/bin/sh\n"), 0o755))
 	t.Setenv("PATH", withBash)
 
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir()}))
+	a, err := New(t.Context(), withDirs(t, Config{}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
-	assert.False(t, slices.ContainsFunc(a.rt.parts, func(p lifecycle.Part) bool { return p.Name == "PATH sync" }))
+	assert.False(t, slices.ContainsFunc(a.rt.parts, func(p lifecycle.Part) bool { return p.Name == "shell PATH" }))
 
 	data := t.TempDir()
-	usrBin, err := filepath.EvalSymlinks("/usr/bin")
-	require.NoError(t, err)
-	stubLaunch(t, loginshell.Result{Path: []string{"/usr/bin", "bin"}}, nil)
-	a, err = New(t.Context(), withDirs(t, Config{DataDir: data, RunLoginShell: true}))
+	runs := stubLaunch(t, loginshell.Result{Path: []string{"/usr/bin", "bin"}}, nil)
+	a, err = New(t.Context(), withDirs(t, Config{Folders: Folders{Data: data}, RunLoginShell: true}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
-	assert.Equal(t, partIndex(t, a, "shell snapshot")-1, partIndex(t, a, "PATH sync"))
+	assert.Equal(t, partIndex(t, a, "shell snapshot")-1, partIndex(t, a, "shell PATH"))
 	startApp(t, a)
+	assert.Equal(t, 1, *runs, "the shell runs once")
 
-	store, err := settings.Open(filepath.Join(data, "settings.json"))
+	list, err := a.rt.Settings.RunPath(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, []settings.PathEntry{
-		{Dir: "/usr/bin", Target: usrBin, State: settings.PathAdopted, Source: settings.SourceShell},
-	}, store.Get().Sandbox.Path)
+	assert.Equal(t, []settings.PathFolder{
+		{Path: "/usr/bin", Origin: settings.OriginShell}, {Path: "bin", Origin: settings.OriginShell},
+	}, list.Search, "stored as the shell answered")
+}
+
+// A launch whose shell answers no usable PATH, as either reader answers an
+// empty one, keeps the PATH an earlier launch stored.
+func TestAnEmptyShellPathKeepsTheLastRow(t *testing.T) {
+	requireSandbox(t)
+	t.Setenv("SHELL", "")
+	data := t.TempDir()
+	db, err := appdb.Open(filepath.Join(data, "app.db"), 0)
+	require.NoError(t, err)
+	_, err = db.Write.Exec(`INSERT INTO shell_path (id, path) VALUES (1, '/usr/bin')`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	stubLaunch(t, loginshell.Result{}, &loginshell.Fault{Reason: "bad output"})
+	a, err := New(t.Context(), withDirs(t, Config{Folders: Folders{Data: data}, RunLoginShell: true}))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, a.Close()) })
+	startApp(t, a)
+	assert.Equal(t, "bad output", a.rt.Settings.PathFault())
+	list, err := a.rt.Settings.RunPath(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []settings.PathFolder{{Path: "/usr/bin", Origin: settings.OriginShell}}, list.Search)
 }
 
 // countProbes replaces probeSandbox with one that counts its calls and keeps
@@ -413,7 +419,7 @@ func countProbes(t *testing.T) (count *atomic.Int32, probed **sandbox.Sandbox) {
 	count, probed = new(atomic.Int32), new(*sandbox.Sandbox)
 	probe := probeSandbox
 	t.Cleanup(func() { probeSandbox = probe })
-	probeSandbox = func(ctx context.Context) (*sandbox.Sandbox, sandbox.Status, error) {
+	probeSandbox = func(ctx context.Context) (*sandbox.Sandbox, sandbox.State, error) {
 		count.Add(1)
 		sb, status, err := probe(ctx)
 		*probed = sb
@@ -428,7 +434,7 @@ func TestTheSandboxIsProbedOnce(t *testing.T) {
 	probes, probed := countProbes(t)
 	launches := stubLaunch(t, loginshell.Result{Path: []string{"/usr/bin"}}, nil)
 
-	a, err := New(t.Context(), withDirs(t, Config{DataDir: t.TempDir(), RunLoginShell: true}))
+	a, err := New(t.Context(), withDirs(t, Config{RunLoginShell: true}))
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, a.Close()) })
 
@@ -464,16 +470,16 @@ func (s *refusingSandbox) System(string, string) sandbox.System { return sandbox
 // policy: the denied-always list, as it stands at each refresh, and Kstack's
 // directories shut.
 func TestTheRefreshRunsInTheSandbox(t *testing.T) {
-	store, err := settings.Open(filepath.Join(t.TempDir(), "settings.json"))
+	store, err := settings.Open(appdbtest.Open(t))
 	require.NoError(t, err)
 	sb := &refusingSandbox{never: []string{"/never"}}
 	kstackDirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
-	svc := newSettingsService(store, sb, nil, sandbox.Status{Available: true}, kstackDirs, "", filepath.Join(kstackDirs[1], "tmp"))
+	svc := newSettingsService(store, sb, nil, sandbox.State{Available: true}, bash.Paths{DeniedDirs: kstackDirs, TmpDir: filepath.Join(kstackDirs[1], "tmp")}, "")
 
-	_, err = svc.RefreshPath(t.Context())
+	err = svc.RefreshPath(t.Context())
 	require.ErrorContains(t, err, "sandbox refused")
 	sb.never = []string{"/never", "/home/new"}
-	_, err = svc.RefreshPath(t.Context())
+	err = svc.RefreshPath(t.Context())
 	require.ErrorContains(t, err, "sandbox refused")
 
 	require.Len(t, sb.runs, 2)
@@ -489,7 +495,7 @@ func TestNewStopsWhenItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	a, err := New(ctx, withDirs(t, Config{DataDir: t.TempDir(), RunLoginShell: true}))
+	a, err := New(ctx, withDirs(t, Config{RunLoginShell: true}))
 
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, a)
@@ -513,7 +519,6 @@ func TestNewTakesTheProviderKeysTheShellSets(t *testing.T) {
 	}
 
 	a, err := New(t.Context(), withDirs(t, Config{
-		DataDir:       t.TempDir(),
 		RunLoginShell: true,
 		LLMKeys:       map[string]string{"openai": "sk-openai-launch-0123456789"},
 	}))
@@ -541,7 +546,7 @@ func TestAQuitDuringTheProbeReleasesTheLock(t *testing.T) {
 
 	_, err := build(ctx, cfg)
 	require.ErrorIs(t, err, context.Canceled)
-	requireUnlocked(t, cfg.DataDir)
+	requireUnlocked(t, cfg.Folders.Data)
 }
 
 // fakeCloud is a cloud platform whose upstream is an httptest TLS server: a GET
@@ -566,7 +571,7 @@ func newFakeCloud(t *testing.T) *fakeCloud {
 func (f *fakeCloud) Target() permissions.Target { return permissions.AWS }
 
 func (f *fakeCloud) Mount(_ context.Context, run bash.CloudRun) (bash.CloudMount, error) {
-	g := runproxy.NewGrant(permissions.AWS, run.Session, run.Asker, run.Refusal, runproxy.Limits{QPS: 100, Burst: 100, Open: 8, Bodies: 8})
+	g := runproxy.NewGrant(permissions.AWS, run.On, run.Session, run.Asker, run.Refusal, runproxy.Limits{QPS: 100, Burst: 100, Open: 8, Bodies: 8})
 	client := f.upstream.Client()
 	host := "127.0.0.1:" + strconv.Itoa(run.Port)
 	forward := func(w http.ResponseWriter, r *http.Request) error {
@@ -585,13 +590,8 @@ func (f *fakeCloud) Mount(_ context.Context, run bash.CloudRun) (bash.CloudMount
 		return err
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !g.Holds(r.Header.Get("X-Fake-Token")) {
-			g.Challenge(w)
-			return
-		}
-		r, done, ok := g.Enter(r)
+		r, done, ok := g.Admit(w, r, r.Header.Get("X-Fake-Token"))
 		if !ok {
-			g.Challenge(w)
 			return
 		}
 		defer done()
@@ -612,7 +612,7 @@ func (f *fakeCloud) Mount(_ context.Context, run bash.CloudRun) (bash.CloudMount
 			return
 		}
 		out := g.Decide(r.Context(), runproxy.Request{
-			Action: permissions.Action{Class: permissions.UpstreamWrite, Summary: "AWS: fake change"},
+			Action: permissions.Action{AccessLevel: permissions.Write, Once: true, Summary: "AWS: fake change"},
 			Sent: runproxy.Sent{
 				Host: f.upstream.Listener.Addr().String(), Method: r.Method, Path: r.URL.RequestURI(),
 				ContentType: r.Header.Get("Content-Type"), Body: body,
@@ -764,15 +764,14 @@ func startAzureE2E(t *testing.T, arm *fakeARM) *e2e {
 	if az == "" {
 		t.Skip("KSTACK_TEST_AZ names no az")
 	}
-	bin, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
+	// Not under /tmp, which a typed folder's check refuses on Linux.
+	bin := testutil.GrantableDir(t)
 	require.NoError(t, os.Symlink(az, filepath.Join(bin, "az")))
 	e := startE2E(t, func(c *Config) {
 		c.cloudPlatforms = []bash.CloudPlatform{bash.NewAzure(fakeAzLogin{}, testutil.DialAnywhere(arm.srv))}
-		c.launchPath = append([]string{bin}, c.launchPath...)
 	})
-	raw := graphql(t, e.url, `mutation { sandboxPathInclude(dir: "`+bin+`", target: "`+bin+`") { dir } }`)
-	require.Contains(t, raw, `"dir":"`+bin+`"`, raw)
+	raw := graphql(t, e.url, `mutation { sandboxPathSet(value: "`+bin+`:$PATH") { value } }`)
+	require.Contains(t, raw, `"value":"`+bin+`:$PATH"`, raw)
 	raw = graphql(t, e.url, `mutation { sandboxCloudAccessSet(target: Azure, on: true) { target on } }`)
 	require.Contains(t, raw, `{"target":"Azure","on":true}`, raw)
 	return e
@@ -800,7 +799,7 @@ func TestAnAzChangeAsks(t *testing.T) {
 	w := e.clusterWriteWithin(t, azConverge, "pending")
 	require.NotNil(t, w.request.Cloud)
 	assert.Equal(t, permissions.Azure, w.request.Action.Target)
-	assert.Equal(t, permissions.Destructive, w.request.Action.Class)
+	assert.Equal(t, permissions.Destructive, w.request.Action.AccessLevel)
 	assert.Equal(t, "Azure: delete resource group rg in Pay-As-You-Go", w.request.Action.Summary)
 	raw := graphql(t, e.url, `mutation { approvalDecide(id: "`+w.id+`", decision: Deny) }`)
 	require.Contains(t, raw, `"approvalDecide":true`, raw)
@@ -1028,7 +1027,7 @@ func TestASandboxedGCPChangeAsks(t *testing.T) {
 	w := e.clusterWrite(t, "pending")
 	require.NotNil(t, w.request.Cloud)
 	assert.Equal(t, permissions.GCP, w.request.Action.Target)
-	assert.Equal(t, permissions.Destructive, w.request.Action.Class)
+	assert.Equal(t, permissions.Destructive, w.request.Action.AccessLevel)
 	assert.Equal(t, "DELETE", w.request.Cloud.Method)
 	assert.Contains(t, w.request.Cloud.Details, tools.Detail{Label: "Account", Value: "dev@example.com"})
 	assert.Empty(t, g.seen, "nothing reaches Google before the user decides")

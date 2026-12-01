@@ -524,7 +524,7 @@ func tool(t *testing.T) *Tool {
 	tl.tmpDir = filepath.Join(k.cache, "tmp")
 	tl.kubectlDir = filepath.Join(k.cache, "kubectl")
 	tl.denied = []string{k.data, k.cache, k.runtime}
-	tl.pathList = defaultEntries
+	tl.pathList = typedDefaultPath
 	for _, dir := range []string{tl.runsDir, tl.tmpDir, tl.kubectlDir} {
 		require.NoError(t, os.MkdirAll(dir, 0o700))
 	}
@@ -584,7 +584,7 @@ func shortTemp(t *testing.T) string {
 }
 
 // fakeSandboxer runs a command as given and keeps each Run it was handed,
-// or answers cmdErr and runs nothing. Its port is 6443, or portErr, and the
+// or answers cmdErr and runs nothing, after hold if set. Its port is 6443, or portErr, and the
 // processes it counts are counted, or countErr.
 type fakeSandboxer struct {
 	confines bool
@@ -628,11 +628,11 @@ func (f *fakeSandboxer) Command(ctx context.Context, r sandbox.Run) (*exec.Cmd, 
 		f.resolvers = append(f.resolvers, string(b))
 	}
 	f.mu.Unlock()
-	if f.hold != nil {
-		return nil, ctx.Err()
-	}
 	if f.cmdErr != nil {
 		return nil, f.cmdErr
+	}
+	if f.hold != nil {
+		return nil, ctx.Err()
 	}
 	cmd := exec.CommandContext(ctx, r.Shell, r.Args...)
 	cmd.Dir, cmd.Env = r.Dir, r.Env
@@ -1112,16 +1112,15 @@ func TestTheSavedFileIsRedactedWhole(t *testing.T) {
 	assert.Contains(t, k.saved, "-----BEGIN RSA PRIVATE KEY-----[redacted]")
 }
 
-// Output past the file limit keeps the limit's worth, and the block says how
-// much the command wrote that the file lacks.
+// Output the command wrote past the file limit is named in the block. Fit's own
+// test checks the cut at the limit.
 func TestOutputPastTheFileLimitSaysWhatWasNotKept(t *testing.T) {
-	r := result{Output: strings.Repeat("x", tools.FileLimit), Discarded: 100}
+	r := result{Output: strings.Repeat("x", tools.InlineLimit+100), Discarded: 100}
 	var k keep
 
 	got := resultText(r, time.Minute, k.save, unconfined)
 
-	assert.Len(t, k.saved, tools.FileLimit)
-	assert.Contains(t, got, "Output too large (8MB). Full output saved to: /results/c1/X.txt; 100 bytes past the limit were not kept\n")
+	assert.Contains(t, got, "Output too large (29.5KB). Full output saved to: /results/c1/X.txt; 100 bytes past the limit were not kept\n")
 }
 
 // A save that failed falls back to the cut, with a note in words of the
@@ -1364,16 +1363,14 @@ func TestThePromptSaysSudoDoesNotWork(t *testing.T) {
 	assert.Contains(t, sandboxPrompt, "cannot create a thread")
 }
 
-// defaultEntries is the platform's default PATH as folders the user included,
+// typedDefaultPath is the platform's default PATH as folders the user typed,
 // so a run over a fake sandbox, which opens no folder, still finds sleep.
-func defaultEntries() settings.RunPath {
-	var entries []settings.PathEntry
-	for _, dir := range filepath.SplitList(defaultPath) {
-		entries = append(entries, settings.PathEntry{
-			Dir: dir, Target: dir, State: settings.PathAdopted, Source: settings.SourceUser,
-		})
+func typedDefaultPath(context.Context) (settings.RunPath, error) {
+	var list settings.RunPath
+	for _, dir := range filepath.SplitList(DefaultPath) {
+		list.Search = append(list.Search, settings.PathFolder{Path: dir, Origin: settings.OriginTyped})
 	}
-	return settings.RunPath{Entries: entries, Resolved: true}
+	return list, nil
 }
 
 // The prompt says what an allow keeps: a change allowed for the chat or always

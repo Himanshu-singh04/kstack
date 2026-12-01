@@ -167,7 +167,7 @@ func TestRunMonitorRefuses(t *testing.T) {
 		want  error
 	}{
 		"no sandbox": {
-			setup: func(_ *testing.T, s *service) { s.sandboxStatus = sandbox.Status{Reason: "no bwrap"} },
+			setup: func(_ *testing.T, s *service) { s.sandboxState = sandbox.State{Reason: "no bwrap"} },
 			want:  ErrNoSandbox,
 		},
 		"a marked cluster":      {setup: func(t *testing.T, s *service) { markCluster(t, s.db, "7") }, want: ErrClusterGone},
@@ -260,17 +260,18 @@ func TestTheMonitorsAskerRecordsAndNeverAsks(t *testing.T) {
 	require.NoError(t, j.LLMCallStarted(t.Context(), "fake"))
 	require.NoError(t, j.ToolCallStarted(t.Context(), bashCall("kubectl delete pod x"), tools.Approval{Sandboxed: true}))
 	asker := monitorAsker{j: j}
-	req := tools.ActionRequest{Action: permissions.Action{Class: permissions.UpstreamWrite, Verb: "delete", Kind: "pods", Summary: "Delete pods/x"}}
+	req := tools.ActionRequest{Action: permissions.Action{Principal: permissions.Monitor, Target: permissions.Kubernetes, AccessLevel: permissions.Write,
+		Operation: "delete", Resource: "pods", Summary: "Delete pods/x"}}
 
 	_, err := asker.Ask(t.Context(), req)
 	assert.ErrorIs(t, err, errMonitorAsked)
 	assert.Zero(t, tableCount(t, s.db, "approvals"))
 
-	require.NoError(t, asker.Record(t.Context(), req, permissions.Denied, "this context is read-only"))
+	require.NoError(t, asker.Record(t.Context(), req, permissions.Denied, "it is never allowed"))
 	var status, reason string
 	require.NoError(t, s.db.Read.QueryRow(`SELECT status, reason FROM approvals WHERE tool_call_id = ?`, string(j.openTool.ID)).Scan(&status, &reason))
 	assert.Equal(t, string(ApprovalRefused), status)
-	assert.Equal(t, "this context is read-only", reason)
+	assert.Equal(t, "it is never allowed", reason)
 }
 
 // startsTask is a tool that starts a background task through its runtime, as
@@ -412,7 +413,7 @@ func TestAMonitorRunThatCannotReadTheToolSettingsIsRefused(t *testing.T) {
 
 	s := startMonitorService(t, "card-7", testTool{name: "echo"})
 	setMonitoring(t, s.db, "7", true)
-	_, err := s.db.Write.Exec(`DROP TABLE tool_settings`)
+	_, err := s.db.Write.Exec(`DROP TABLE settings`)
 	require.NoError(t, err)
 
 	_, err = s.RunMonitor(t.Context(), "7", fakeTarget(s), "look at the pods")

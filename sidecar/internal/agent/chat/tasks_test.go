@@ -171,12 +171,21 @@ func (e *taskTool) startOne(tasks tools.Tasks) (string, string, error) {
 func taskCall() llm.Block { return llm.StagedCall("Task", `{}`) }
 
 // startTaskTurn sends a question whose answer starts one task, and returns the
-// answer once settled with the task.
+// answer once its turn has ended, kick included, with the task. The turn kicks
+// after it settles, so a test that waited only for the settle could have a task's
+// end start a notice turn from that kick, behind the task's own.
 func startTaskTurn(t *testing.T, s *service, tt *taskTool, chatID *ChatID, key string) (ChatMessage, *fakeTask) {
 	t.Helper()
+	// The turn is taken while the task's start holds it.
+	tt.holding, tt.hold = make(chan struct{}), make(chan struct{})
 	fakeOf(s).SetToolCalls(taskCall())
 	msg := send(t, s, chatID, key, "start it")
+	testutil.Wait(t, tt.holding, "the task's start")
+	turn := heldTurn(t, s, msg.ChatID)
+	close(tt.hold)
 	ft := testutil.Recv(t, tt.ready, "the task to start")
+	tt.holding, tt.hold = nil, nil
+	awaitTurnDone(t, turn)
 	return awaitSettled(t, s, msg.ChatID, msg.ID), ft
 }
 
@@ -483,10 +492,10 @@ func TestTheLiveTurnShowsItsTask(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, msg.ChatID)
+	st, err := s.WatchMessageCollection(ctx, msg.ChatID)
 	require.NoError(t, err)
-	withTask := func(status BackgroundTaskStatus) func(ChatMessageWatchFrame) bool {
-		return func(f ChatMessageWatchFrame) bool {
+	withTask := func(status BackgroundTaskStatus) func(ChatMessageCollectionWatchFrame) bool {
+		return func(f ChatMessageCollectionWatchFrame) bool {
 			if f.Message == nil || f.Message.ID != msg.ID {
 				return false
 			}
@@ -563,9 +572,9 @@ func awaitNoticeTurn(t *testing.T, s *service, chatID ChatID, seen ...MessageID)
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, chatID)
+	st, err := s.WatchMessageCollection(ctx, chatID)
 	require.NoError(t, err)
-	f := awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	f := awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		m := f.Message
 		return m != nil && m.Role == RoleAssistant && !slices.Contains(seen, m.ID) && !m.Status.inFlight()
 	})
@@ -986,14 +995,14 @@ func TestTheStartSweepMarksRunningTasksLost(t *testing.T) {
 	}
 	require.NoError(t, db.Close())
 
-	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.Status{}, testSettings(t), nil)
+	s, err := newService(openTestDB(t, dir), chatsDirIn(dir), monitorDirIn(dir), fakeLLM(), noClusterCards, nil, testReaders, noLists, sandbox.State{}, testSettings(t), nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	st, err := s.WatchMessages(ctx, c.ID)
+	st, err := s.WatchMessageCollection(ctx, c.ID)
 	require.NoError(t, err)
 	startPrepared(t, s)
-	awaitFrame(t, st.Frames, func(f ChatMessageWatchFrame) bool {
+	awaitFrame(t, st.Frames, func(f ChatMessageCollectionWatchFrame) bool {
 		if f.Message == nil || f.Message.ID != turn.Assistant {
 			return false
 		}
@@ -1162,7 +1171,9 @@ func TestANoticeTurnThatCannotWriteStartsNothing(t *testing.T) {
 			ft.exit(0)
 			testutil.Wait(t, done, "the row")
 
-			assert.Nil(t, s.turnOf(first.ChatID), "the slot is free")
+			// The notice turn the row's kick starts runs on, reserving the
+			// slot until its refused write releases it.
+			require.Eventually(t, func() bool { return s.turnOf(first.ChatID) == nil }, testutil.Timeout, time.Millisecond, "the slot is free")
 			msgs, err := s.transcript(t.Context(), first.ChatID)
 			require.NoError(t, err)
 			assert.Len(t, msgs, 2, "nothing filed")

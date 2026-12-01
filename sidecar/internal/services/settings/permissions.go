@@ -15,296 +15,374 @@
 package settings
 
 import (
-	"cmp"
-	"encoding/json"
+	"context"
 	"errors"
-	"path/filepath"
+	"fmt"
 	"slices"
+	"strings"
 
+	"github.com/kstackhq/kstack/sidecar/internal/appdb"
+	"github.com/kstackhq/kstack/sidecar/internal/lib/apimeta"
 	"github.com/kstackhq/kstack/sidecar/internal/run/permissions"
 )
 
-// ContextMode is the mode for the contexts a pattern matches.
-type ContextMode struct {
-	Context string           `json:"context"`
-	Mode    permissions.Mode `json:"mode"`
-}
-
-// ModeSource is where a context's mode comes from.
+// ModeSource is where an account's mode comes from.
 type ModeSource string
 
 const (
-	// SourceRefused is every context read-only while the file's modes are held.
-	SourceRefused ModeSource = "refused"
-	// SourceEntry is a Modes entry whose pattern matches.
+	// SourceEntry is the account's own row.
 	SourceEntry ModeSource = "entry"
-	// SourceDefault is DefaultMode.
+	// SourceDefault is its target's default.
 	SourceDefault ModeSource = "default"
 )
 
-// ContextModeState is one context's effective mode, as Settings shows it.
-// Pattern is the Modes entry that decided it, for SourceEntry, and Own whether
-// that entry names this context alone, which is what ClearMode removes.
-type ContextModeState struct {
-	Context string
-	Mode    permissions.Mode
-	Source  ModeSource
-	Pattern string
-	Own     bool
+// ModeState is one account's mode and where it comes from.
+type ModeState struct {
+	Mode   permissions.Mode
+	Source ModeSource
 }
 
-// The keys of the fields that answer their strictest state while the store
-// holds them.
-const (
-	FieldDefaultMode = "permissions.defaultMode"
-	FieldModes       = "permissions.modes"
-	FieldRules       = "permissions.rules"
+// ModeRow is one row of the modes: an account's, or with Account "*" its
+// target's default.
+type ModeRow struct {
+	Target  permissions.Target
+	Account string
+	Mode    permissions.Mode
+}
+
+var (
+	// ErrClusterGone is a mode or rule for a cluster that is gone or awaiting
+	// deletion.
+	ErrClusterGone = errors.New("settings: the cluster is gone")
+	// ErrNoKubeContext is a mode or rule for a cluster with no kube-context,
+	// which Settings does not list.
+	ErrNoKubeContext = errors.New("settings: only a cluster with a kube-context has a mode or rule of its own")
+	// ErrNoRule is a rule id the always rules do not hold.
+	ErrNoRule = errors.New("settings: no rule has this id")
+	// ErrNoGrant is an id no always folder grant has.
+	ErrNoGrant = errors.New("settings: no folder grant has this id")
 )
 
-// ModeFor is context's mode and where it comes from: read-only while modes is
-// held, else the first Modes entry matching it, else DefaultMode.
-func (s *Store) ModeFor(context string) ContextModeState {
-	st := ContextModeState{Context: context}
-	if s.Held(FieldModes) {
-		st.Mode, st.Source = permissions.ReadOnly, SourceRefused
-		return st
+// RuleRefusal is why a rule cannot be written, in the user's words.
+type RuleRefusal string
+
+func (r RuleRefusal) Error() string { return string(r) }
+
+// ModeRefusal is why a mode cannot be written, in the user's words.
+type ModeRefusal string
+
+func (r ModeRefusal) Error() string { return string(r) }
+
+// FolderGrant is one folder grant as stored: its folder, absolute and
+// resolved, and whether it grants writes.
+type FolderGrant struct {
+	ID    string
+	Path  string
+	Write bool
+}
+
+// defaultAccount is the account a target's default mode is stored under.
+const defaultAccount = "*"
+
+// readMode is a stored mode: read-only for one Kstack cannot use.
+func readMode(stored string) permissions.Mode {
+	if mode := permissions.Mode(stored); slices.Contains(permissions.Modes, mode) {
+		return mode
 	}
-	v := s.Get()
-	for _, m := range v.Permissions.Modes {
-		if permissions.Match(m.Context, context) {
-			st.Mode, st.Source, st.Pattern = m.Mode, SourceEntry, m.Context
-			st.Own = m.Context == permissions.Literal(context)
-			return st
+	return permissions.ModeReadOnly
+}
+
+// ModeFor is the mode of target's account and where it comes from: its own
+// row, else the target's default row, else ask. A mode Kstack cannot use is
+// read-only. A read that fails is an error, which a decision reads as
+// read-only.
+func (s *Store) ModeFor(ctx context.Context, target permissions.Target, account string) (ModeState, error) {
+	account = canonicalScope(string(target), account)
+	rows, err := s.stmts.Stmts().Query(ctx, stmtSelectAccountModes, string(target), account)
+	if err != nil {
+		return ModeState{}, fmt.Errorf("select modes: %w", err)
+	}
+	found, err := scanAll(rows, func() (ModeRow, error) {
+		var r ModeRow
+		var mode string
+		if err := rows.Scan(&r.Account, &mode); err != nil {
+			return ModeRow{}, fmt.Errorf("scan mode: %w", err)
 		}
+		r.Mode = readMode(mode)
+		return r, nil
+	})
+	if err != nil {
+		return ModeState{}, err
 	}
-	st.Mode, st.Source = defaultMode(v), SourceDefault
-	return st
-}
-
-// DefaultMode is the mode of a context nothing else names: Ask when unset.
-func (s *Store) DefaultMode() permissions.Mode {
-	return defaultMode(s.Get())
-}
-
-func defaultMode(v Settings) permissions.Mode {
-	return cmp.Or(v.Permissions.DefaultMode, permissions.Ask)
-}
-
-// Rules is the always rules as a decision reads them. While rules is held,
-// the rules that passed less every Allow, plus permissions.Refused and
-// permissions.RefusedSecrets, which are never written to the file and whose
-// ids the rules check refuses there.
-func (s *Store) Rules() []permissions.Rule {
-	rules := s.Get().Permissions.Rules
-	if !s.Held(FieldRules) {
-		return rules
+	st := ModeState{Mode: permissions.ModeAsk, Source: SourceDefault}
+	for _, r := range found {
+		if r.Account == account {
+			return ModeState{Mode: r.Mode, Source: SourceEntry}, nil
+		}
+		st.Mode = r.Mode
 	}
-	rules = slices.DeleteFunc(rules, func(r permissions.Rule) bool { return r.Effect == permissions.Allow })
-	return append(rules, permissions.Refused, permissions.RefusedSecrets)
+	return st, nil
 }
 
-// SetDefaultMode sets the default mode, which also fixes a refused one.
-func (s *Store) SetDefaultMode(mode permissions.Mode) error {
-	return s.Update(func(v *Settings) error {
-		v.Permissions.DefaultMode = mode
-		return nil
-	}, FieldDefaultMode)
+// Modes is every row of the modes, each mode Kstack cannot use read-only.
+func (s *Store) Modes(ctx context.Context) ([]ModeRow, error) {
+	rows, err := s.stmts.Stmts().Query(ctx, stmtSelectModes)
+	if err != nil {
+		return nil, fmt.Errorf("select modes: %w", err)
+	}
+	return scanAll(rows, func() (ModeRow, error) {
+		var r ModeRow
+		var target, mode string
+		if err := rows.Scan(&target, &r.Account, &mode); err != nil {
+			return ModeRow{}, fmt.Errorf("scan mode: %w", err)
+		}
+		r.Target, r.Mode = permissions.Target(target), readMode(mode)
+		return r, nil
+	})
 }
 
-// SetMode sets context's own mode: an entry that names it alone, first in
-// Modes so no pattern decides it, in place of one already there.
-func (s *Store) SetMode(context string, mode permissions.Mode) error {
-	entry := ContextMode{Context: permissions.Literal(context), Mode: mode}
-	return s.Update(func(v *Settings) error {
-		v.Permissions.Modes = append([]ContextMode{entry}, withoutEntry(v.Permissions.Modes, entry.Context)...)
+// SetMode sets the mode of target's account, "*" for the target's default.
+// A Kubernetes account is a cluster Settings lists: ErrClusterGone for one
+// that is gone or awaiting deletion, ErrNoKubeContext for one with no
+// kube-context. A cloud account is any literal with no /, stored in lower
+// case. Anything else is a ModeRefusal.
+func (s *Store) SetMode(ctx context.Context, target permissions.Target, account string, mode permissions.Mode) error {
+	account = canonicalScope(string(target), account)
+	if !slices.Contains(permissions.Modes, mode) {
+		return ModeRefusal(fmt.Sprintf("no mode is named %q", mode))
+	}
+	if err := checkAccount(target, account); err != nil {
+		return err
+	}
+	return s.write(ctx, appdb.KeyPermissions, func(st stmts) error {
+		if target == permissions.Kubernetes && account != defaultAccount {
+			if err := requireKubeContext(ctx, st, apimeta.ClusterID(account)); err != nil {
+				return err
+			}
+		}
+		if _, err := st.Exec(ctx, stmtUpsertMode, string(target), account, string(mode), s.now().UnixMilli()); err != nil {
+			return fmt.Errorf("write mode: %w", err)
+		}
 		return nil
 	})
 }
 
-// ClearMode removes context's own mode.
-func (s *Store) ClearMode(context string) error {
-	return s.Update(func(v *Settings) error {
-		v.Permissions.Modes = withoutEntry(v.Permissions.Modes, permissions.Literal(context))
+// ClearMode removes the mode of target's account, putting it back on the
+// target's default, or the default back on ask: ErrClusterGone for a
+// Kubernetes account that is gone or awaiting deletion.
+func (s *Store) ClearMode(ctx context.Context, target permissions.Target, account string) error {
+	account = canonicalScope(string(target), account)
+	if err := checkAccount(target, account); err != nil {
+		return err
+	}
+	return s.write(ctx, appdb.KeyPermissions, func(st stmts) error {
+		if target == permissions.Kubernetes && account != defaultAccount {
+			if _, err := clusterHasKubeContext(ctx, st, apimeta.ClusterID(account)); err != nil {
+				return err
+			}
+		}
+		if _, err := st.Exec(ctx, stmtDeleteMode, string(target), account); err != nil {
+			return fmt.Errorf("delete mode: %w", err)
+		}
 		return nil
 	})
 }
 
-func withoutEntry(modes []ContextMode, pattern string) []ContextMode {
-	return slices.DeleteFunc(slices.Clone(modes), func(m ContextMode) bool { return m.Context == pattern })
+// canonicalScope is scope, or an account, as the classifiers spell it for
+// target: lower case, but for Kubernetes, whose account is a cluster's record
+// id. A rule or a mode spelled otherwise would never match.
+func canonicalScope(target, scope string) string {
+	if target == string(permissions.Kubernetes) {
+		return scope
+	}
+	return strings.ToLower(scope)
 }
 
-// ErrNoRule is a rule id the settings do not hold.
-var ErrNoRule = errors.New("settings: no rule has this id")
-
-// AddRule adds an always rule, which the rules check reads first.
-func (s *Store) AddRule(r permissions.Rule) error {
-	return s.Update(func(v *Settings) error {
-		v.Permissions.Rules = append(v.Permissions.Rules, r)
+// checkAccount refuses a target Kstack does not know, and an account that is
+// neither "*" nor a non-empty literal with no /.
+func checkAccount(target permissions.Target, account string) error {
+	if _, ok := permissions.TargetNamed(string(target)); !ok {
+		return ModeRefusal(fmt.Sprintf("no target is named %q", target))
+	}
+	if account == defaultAccount {
 		return nil
-	})
+	}
+	if _, ok := permissions.LiteralValue(account); account == "" || strings.Contains(account, "/") || !ok {
+		return ModeRefusal("an account is one name, with no / and no * or ?")
+	}
+	return nil
 }
 
-// RemoveRule removes the always rule with id.
-func (s *Store) RemoveRule(id string) error {
-	return s.Update(func(v *Settings) error {
-		i := slices.IndexFunc(v.Permissions.Rules, func(r permissions.Rule) bool { return r.ID == id })
+// Rules is the always rules in the order written, each row CheckRule refuses
+// read as permissions.Unread in its place. A read that fails is an error,
+// which a decision reads as permissions.Unread.
+func (s *Store) Rules(ctx context.Context) ([]permissions.Rule, error) {
+	return selectRules(ctx, s.stmts.Stmts())
+}
+
+// AddRule writes r as an always rule, under a fresh id when it has none and
+// its scope as canonicalScope spells it, and answers it as written: a RuleRefusal for a rule Kstack cannot apply,
+// ErrClusterGone or ErrNoKubeContext for a Kubernetes rule naming a cluster
+// as SetMode refuses it, and the rule held already, unwritten, when the rules
+// hold the same one.
+func (s *Store) AddRule(ctx context.Context, r permissions.Rule) (permissions.Rule, error) {
+	r.Scope = canonicalScope(r.Target, r.Scope)
+	if err := CheckRule(r); err != nil {
+		return permissions.Rule{}, err
+	}
+	err := s.write(ctx, appdb.KeyPermissions, func(st stmts) error {
+		if cluster, ok := ruleCluster(r); ok {
+			if err := requireKubeContext(ctx, st, cluster); err != nil {
+				return err
+			}
+		}
+		held, err := selectRuleRows(ctx, st)
+		if err != nil {
+			return err
+		}
+		if i := slices.IndexFunc(held, r.Same); i >= 0 {
+			r = held[i]
+			return errUnchanged
+		}
+		if r.ID == "" {
+			r.ID = appdb.NewID()
+		}
+		return insertRule(ctx, st, r, s.now().UnixMilli())
+	})
+	if err != nil {
+		return permissions.Rule{}, err
+	}
+	return r, nil
+}
+
+// ruleCluster is the cluster a Kubernetes rule names, false for a rule naming
+// none: another target's, or one whose first scope segment is a pattern.
+func ruleCluster(r permissions.Rule) (apimeta.ClusterID, bool) {
+	if r.Target != string(permissions.Kubernetes) {
+		return "", false
+	}
+	cluster, ok := r.Account()
+	return apimeta.ClusterID(cluster), ok
+}
+
+// UpdateRule replaces the always rule id with r, keeping its id and its place,
+// and answers it as written. It refuses as AddRule does, and answers
+// ErrNoRule when no always rule has id. When another always rule is the same
+// as r, id is removed and that rule answered.
+func (s *Store) UpdateRule(ctx context.Context, id string, r permissions.Rule) (permissions.Rule, error) {
+	r.Scope = canonicalScope(r.Target, r.Scope)
+	if err := CheckRule(r); err != nil {
+		return permissions.Rule{}, err
+	}
+	r.ID = id
+	err := s.write(ctx, appdb.KeyPermissions, func(st stmts) error {
+		if cluster, ok := ruleCluster(r); ok {
+			if err := requireKubeContext(ctx, st, cluster); err != nil {
+				return err
+			}
+		}
+		held, err := selectRuleRows(ctx, st)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(held, func(h permissions.Rule) bool { return h.ID == id })
 		if i < 0 {
 			return ErrNoRule
 		}
-		v.Permissions.Rules = slices.Delete(v.Permissions.Rules, i, i+1)
-		return nil
-	})
-}
-
-// PutRule swaps the first always rule replaces passes for r, where it stands
-// and under its id, else appends r. One update, so a lookup and its write
-// cannot interleave with another's.
-func (s *Store) PutRule(r permissions.Rule, replaces func(permissions.Rule) bool) error {
-	return s.Update(func(v *Settings) error {
-		i := slices.IndexFunc(v.Permissions.Rules, replaces)
-		if i < 0 {
-			v.Permissions.Rules = append(v.Permissions.Rules, r)
-			return nil
+		if held[i] == r {
+			return errUnchanged
 		}
-		r.ID = v.Permissions.Rules[i].ID
-		v.Permissions.Rules[i] = r
-		return nil
+		if j := slices.IndexFunc(held, func(h permissions.Rule) bool { return h.ID != id && h.Same(r) }); j >= 0 {
+			r = held[j]
+			return execOne(ctx, st, stmtDeleteRule, ErrNoRule, id)
+		}
+		return execOne(ctx, st, stmtUpdateRule, ErrNoRule, append(RuleValues(r)[1:], s.now().UnixMilli(), id)...)
 	})
-}
-
-// ErrNotHeld is a discard of a field the store does not hold.
-var ErrNotHeld = errors.New("settings: this setting holds nothing Kstack cannot read")
-
-// DiscardRefused writes modes or rules as it stands, the elements that passed,
-// which ends the hold and drops what could not be read.
-func (s *Store) DiscardRefused(field string) error {
-	if (field != FieldModes && field != FieldRules) || !s.Held(field) {
-		return ErrNotHeld
+	if err != nil {
+		return permissions.Rule{}, err
 	}
-	return s.Update(func(*Settings) error { return nil }, field)
+	return r, nil
 }
 
-var validModes = map[permissions.Mode]bool{permissions.ReadOnly: true, permissions.Ask: true, permissions.Auto: true}
+// RemoveRule removes the always rule id: ErrNoRule when none has it.
+func (s *Store) RemoveRule(ctx context.Context, id string) error {
+	return s.write(ctx, appdb.KeyPermissions, func(st stmts) error { return execOne(ctx, st, stmtDeleteRule, ErrNoRule, id) })
+}
 
-func checkDefaultMode(v *Settings) []Refusal {
-	if v.Permissions.DefaultMode == "" || validModes[v.Permissions.DefaultMode] {
-		return nil
+// FolderGrants is the always folder grants in the order written, unchecked: a
+// grant is checked where it is read. A read that fails is an error.
+func (s *Store) FolderGrants(ctx context.Context) ([]FolderGrant, error) {
+	return selectFolderGrants(ctx, s.stmts.Stmts())
+}
+
+// GrantFolder writes an always grant of path, which its caller has checked. A
+// folder granted already keeps its grant's id and changes its access.
+func (s *Store) GrantFolder(ctx context.Context, path string, write bool) error {
+	return s.write(ctx, appdb.KeyPermissions, func(st stmts) error {
+		return upsertFolderGrant(ctx, st, appdb.NewID(), path, write, s.now().UnixMilli())
+	})
+}
+
+// RevokeFolder removes the always folder grant id: ErrNoGrant when none has
+// it.
+func (s *Store) RevokeFolder(ctx context.Context, id string) error {
+	return s.write(ctx, appdb.KeyPermissions, func(st stmts) error { return execOne(ctx, st, stmtDeleteFolderGrant, ErrNoGrant, id) })
+}
+
+// ListenForPermissionChanges notifies after each write of the modes, the always rules or
+// the always folder grants commits. Listen before the first read.
+func (s *Store) ListenForPermissionChanges() ChangeNotifications {
+	return s.db.ListenForChanges(appdb.KeyPermissions)
+}
+
+var validEffects = []permissions.Effect{permissions.Allow, permissions.Deny, permissions.Ask}
+
+// CheckRule is why r cannot be written, as a RuleRefusal, or nil. Every
+// writer of permission_rules checks a rule here first, and every read of one
+// runs it too.
+func CheckRule(r permissions.Rule) error {
+	if reason := ruleRefusal(r); reason != "" {
+		return RuleRefusal(reason)
 	}
-	r := Refusal{Field: FieldDefaultMode, Value: jsonOf(v.Permissions.DefaultMode), Reason: "is not read-only, ask or auto"}
-	v.Permissions.DefaultMode = ""
-	return []Refusal{r}
+	return nil
 }
 
-func checkModes(v *Settings) []Refusal {
-	var refused []Refusal
-	v.Permissions.Modes = slices.DeleteFunc(v.Permissions.Modes, func(m ContextMode) bool {
-		reason := ""
-		switch {
-		case m.Context == "":
-			reason = "names no context"
-		case !validModes[m.Mode]:
-			reason = "has a mode other than read-only, ask or auto"
-		default:
-			return false
-		}
-		refused = append(refused, Refusal{Field: FieldModes, Value: jsonOf(m), Reason: reason})
-		return true
-	})
-	return refused
-}
-
-var validEffects = map[permissions.Effect]bool{permissions.Allow: true, permissions.Deny: true, permissions.AskFor: true}
-
-// ruleClasses are the classes a rule may name: a folder grant's, the ones a
-// cluster write is classified as, and a Secret read's. Nothing decides a rule
-// of another class.
-var ruleClasses = map[permissions.Class]bool{
-	permissions.ReadInside: true, permissions.WriteInside: true,
-	permissions.UpstreamWrite: true, permissions.Destructive: true,
-	permissions.SecretRead: true,
-}
-
-// secretReadVerbs are the verbs a Secret read is classified with.
-var secretReadVerbs = map[string]bool{"": true, "get": true, "list": true, "watch": true}
-
-func checkRules(v *Settings) []Refusal {
-	var refused []Refusal
-	seen := map[string]bool{}
-	v.Permissions.Rules = slices.DeleteFunc(v.Permissions.Rules, func(r permissions.Rule) bool {
-		reason := ruleRefusal(r, seen)
-		seen[r.ID] = true
-		if reason == "" {
-			return false
-		}
-		refused = append(refused, Refusal{Field: FieldRules, Value: jsonOf(r), Reason: reason})
-		return true
-	})
-	return refused
-}
-
-// ruleRefusal is why r cannot be read, or "".
-func ruleRefusal(r permissions.Rule, seen map[string]bool) string {
+// ruleRefusal is why r cannot be written, or "".
+func ruleRefusal(r permissions.Rule) string {
+	_, levelKnown := permissions.LevelNamed(string(r.AccessLevel))
+	_, targetKnown := permissions.TargetNamed(r.Target)
+	_, accountNamed := r.Account()
 	switch {
-	case r.ID == "":
-		return "has no id"
-	case r.ID == permissions.Refused.ID || r.ID == permissions.RefusedSecrets.ID:
+	case r.ID == permissions.Refused.ID || r.ID == permissions.RefusedData.ID:
 		return "has the id Kstack keeps for its own rule"
-	case seen[r.ID]:
-		return "repeats another rule's id"
-	case !validEffects[r.Effect]:
+	case !slices.Contains(validEffects, r.Effect):
 		return "has an effect other than allow, deny or ask"
-	case !ruleClasses[r.Class]:
-		return "names a class no rule decides: only 1 (folder reads), 2 (folder reads and writes), " +
-			"4 (cluster writes), 5 (destructive cluster writes) and 6 (Secret reads)"
-	case r.Class == permissions.ReadInside || r.Class == permissions.WriteInside:
-		return folderRuleRefusal(r)
-	case r.Folder != "":
-		return "names a folder, which only a folder grant does"
-	case r.Class == permissions.SecretRead:
-		return secretRuleRefusal(r)
-	case r.Effect == permissions.Allow && r.Class == permissions.Destructive:
-		return "allows a destructive write, which always asks"
-	}
-	return ""
-}
-
-// secretRuleRefusal is why a Secret read rule cannot be read, or "": it may
-// name what a Secret read is classified with, and nothing else.
-func secretRuleRefusal(r permissions.Rule) string {
-	switch {
-	case r.Inside:
-		return "is a Secret read rule marked inside, which only a cluster write rule may be"
-	case r.Namespace == permissions.ClusterScope:
-		return "is a Secret read rule naming [cluster], though every Secret is in a namespace"
-	case !secretReadVerbs[r.Verb]:
-		return "is a Secret read rule naming a verb other than get, list or watch"
-	case r.Group != "" && r.Group != "core":
-		return "is a Secret read rule naming a group other than core"
-	case r.Kind != "" && r.Kind != "secrets":
-		return "is a Secret read rule naming a resource other than secrets"
-	}
-	return ""
-}
-
-// folderRuleRefusal is why a folder grant cannot be read, or "", by its value
-// alone: what needs the disk is CheckFolder's, run whenever a grant is read.
-func folderRuleRefusal(r permissions.Rule) string {
-	switch {
+	case !levelKnown:
+		return "names an access level Kstack does not know"
+	case r.AccessLevel == permissions.Read || r.AccessLevel == permissions.Reach:
+		return "names reads or reach, which no rule decides"
+	case r.Principal != "*" && r.Principal != string(permissions.Chat) && r.Principal != string(permissions.Subagent):
+		return "names a principal other than anyone, chat or subagent: the boundary alone decides the monitor and the console"
+	case r.Target != "*" && !targetKnown:
+		return "names a target Kstack does not know"
+	case !r.Storable():
+		return "has an empty scope, operation or resource"
+	case innerDoubleStar(r.Scope) || innerDoubleStar(r.Resource):
+		return "has a ** that is not a path's last segment"
 	case r.Effect != permissions.Allow:
-		return "is a folder rule that does not allow, which no folder rule may"
-	case r.Folder == "":
-		return "is a folder rule that names no folder"
-	case !filepath.IsAbs(r.Folder) || filepath.Clean(r.Folder) != r.Folder:
-		return "names a folder that is not an absolute, clean path"
-	case r.Folder == string(filepath.Separator):
-		return "names the root, which cannot be granted"
-	case r.Context != "" || r.Namespace != "" || r.Verb != "" || r.Group != "" || r.Kind != "":
-		return "is a folder rule that names a cluster field"
+		return ""
+	case r.AccessLevel == permissions.Destructive:
+		return "allows a destructive change, which always asks"
+	case r.Principal == string(permissions.Subagent):
+		return "allows for a subagent, which its parent's verdict would never let win"
+	case r.Target == "*" || !accountNamed:
+		return "allows on every target or account, which only a deny or ask rule may"
 	}
 	return ""
 }
 
-func jsonOf(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+// innerDoubleStar is whether path has a ** segment before its last.
+func innerDoubleStar(path string) bool {
+	segs := strings.Split(path, "/")
+	return slices.Contains(segs[:len(segs)-1], "**")
 }

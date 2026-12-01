@@ -12,6 +12,7 @@ import (
 
 	"github.com/kstackhq/kstack/sidecar/graph/model"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
+	"github.com/kstackhq/kstack/sidecar/internal/run/permissions"
 	"github.com/kstackhq/kstack/sidecar/internal/services/envvars"
 	"github.com/kstackhq/kstack/sidecar/internal/services/logs"
 	"github.com/kstackhq/kstack/sidecar/internal/services/logs/logline"
@@ -30,13 +31,13 @@ func TestTheChatRefusalTableIsPinned(t *testing.T) {
 	}
 }
 
-// mapStream applies mapFn to every source value in order, then closes the
+// mapSubscription applies mapFn to every source value in order, then closes the
 // output and runs unsub when the source channel closes.
-func TestMapStreamMapsValuesAndClosesWithSource(t *testing.T) {
+func TestMapSubscriptionMapsValuesAndClosesWithSource(t *testing.T) {
 	sub := make(chan int)
 	unsubbed := make(chan struct{})
 
-	out := mapStream(context.Background(), sub, func() { close(unsubbed) }, strconv.Itoa)
+	out := mapSubscription(context.Background(), sub, func() { close(unsubbed) }, strconv.Itoa)
 
 	go func() {
 		sub <- 1
@@ -56,12 +57,12 @@ func TestMapStreamMapsValuesAndClosesWithSource(t *testing.T) {
 
 // Cancelling ctx tears the stream down: the output channel closes and unsub
 // runs, even though the source channel stays open.
-func TestMapStreamStopsOnContextCancel(t *testing.T) {
+func TestMapSubscriptionStopsOnContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sub := make(chan int)
 	unsubbed := make(chan struct{})
 
-	out := mapStream(ctx, sub, func() { close(unsubbed) }, strconv.Itoa)
+	out := mapSubscription(ctx, sub, func() { close(unsubbed) }, strconv.Itoa)
 
 	cancel()
 
@@ -72,12 +73,12 @@ func TestMapStreamStopsOnContextCancel(t *testing.T) {
 // Cancelling ctx while the pump is blocked sending a mapped value (no reader
 // on the output channel) still tears the stream down — the send must not wedge
 // the goroutine past cancellation.
-func TestMapStreamStopsOnContextCancelDuringSend(t *testing.T) {
+func TestMapSubscriptionStopsOnContextCancelDuringSend(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sub := make(chan int)
 	unsubbed := make(chan struct{})
 
-	out := mapStream(ctx, sub, func() { close(unsubbed) }, strconv.Itoa)
+	out := mapSubscription(ctx, sub, func() { close(unsubbed) }, strconv.Itoa)
 
 	// The source is unbuffered, so this returns only once the pump has taken the
 	// value — which leaves it blocked sending "1" to the unread output.
@@ -88,19 +89,6 @@ func TestMapStreamStopsOnContextCancelDuringSend(t *testing.T) {
 	// ready beside ctx.Done, and select would pick between them at random.
 	testutil.RecvClosed(t, unsubbed, "the unsub channel")
 	testutil.RecvClosed(t, out, "the output channel")
-}
-
-// A grant the settings refuse by its shape is a validation error under the
-// folder rule, carrying the settings' own reason.
-func TestFolderErrNamesARefusedShape(t *testing.T) {
-	rule := settings.Refusal{Field: "permissions.rules", Value: "x", Reason: "is not a rule"}
-	var e *gqlerror.Error
-	if !errors.As(folderErr(rule), &e) {
-		t.Fatalf("folderErr(%v) is not a GraphQL error", rule)
-	}
-	if e.Extensions["code"] != "KSTACK_VALIDATION_ERROR" || e.Extensions["rule"] != "folder" || e.Message != rule.Error() {
-		t.Errorf("folderErr(%v) = %q %v", rule, e.Message, e.Extensions)
-	}
 }
 
 // A variable the service refuses is a validation error under the env-var rule,
@@ -116,10 +104,20 @@ func TestEnvVarErrNamesTheRefusal(t *testing.T) {
 	assert.Equal(t, "KSTACK_RECORD_NOT_FOUND", e.Extensions["code"])
 }
 
+// A mode's refusal is a validation error in the user's words, the way every
+// other permission refusal is.
+func TestPermissionsAfterNamesAModeRefusal(t *testing.T) {
+	_, err := (&Resolver{}).permissionsAfter(context.Background(), settings.ModeRefusal(`no mode is named "sometimes"`))
+	var e *gqlerror.Error
+	require.ErrorAs(t, err, &e)
+	assert.Equal(t, "KSTACK_VALIDATION_ERROR", e.Extensions["code"])
+	assert.Equal(t, `no mode is named "sometimes"`, e.Message)
+}
+
 // A failure that is no refusal stays opaque through the executable, variable and
 // permission mappers: a client can do nothing with a store fault but report it.
 func TestAFailureThatIsNoRefusalStaysOpaque(t *testing.T) {
-	boom := errors.New("settings file unreadable")
+	boom := errors.New("disk I/O error")
 
 	assert.Equal(t, boom, sandboxExecutableErr(boom))
 	assert.Equal(t, boom, envVarErr(boom))
@@ -229,7 +227,7 @@ func TestPageOfAFirstPage(t *testing.T) {
 	})
 
 	last := logs.PageFromLast
-	assert.Equal(t, &model.LogRecordsPage{
+	assert.Equal(t, &model.LogsFetchResult{
 		Request: &model.LogsFetchRequest{
 			Sources: ptrSlice(scope.Sources), Filters: ptrSlice(scope.Filters), Grep: "error", Since: &since,
 			Before: &tools.LogsPadding{Span: "PT5M"}, After: &tools.LogsPadding{Lines: 20},
@@ -256,21 +254,21 @@ func TestPageOfAContinuation(t *testing.T) {
 
 // A follow maps field by field from each start: a moment with its scope, a
 // cursor alone, and a cursor with seen and a message cap.
-func TestFollowRequestOfEachStart(t *testing.T) {
+func TestTailRequestOfEachStart(t *testing.T) {
 	since := time.Date(2026, 10, 8, 10, 0, 0, 0, time.UTC)
 	cursor, msgCap := "opaque", 100
 	for _, c := range []struct {
-		in   model.LogsFollowInput
-		want logs.FollowRequest
+		in   model.LogsTailInput
+		want logs.TailRequest
 	}{
-		{model.LogsFollowInput{Scope: &scope, Since: &since}, logs.FollowRequest{Scope: scope, Since: &since}},
-		{model.LogsFollowInput{Cursor: &cursor}, logs.FollowRequest{Cursor: &cursor}},
+		{model.LogsTailInput{Scope: &scope, Since: &since}, logs.TailRequest{Scope: scope, Since: &since}},
+		{model.LogsTailInput{Cursor: &cursor}, logs.TailRequest{Cursor: &cursor}},
 		{
-			model.LogsFollowInput{Cursor: &cursor, Seen: []string{"line-a"}, MaxMessageBytes: &msgCap},
-			logs.FollowRequest{Cursor: &cursor, Seen: []string{"line-a"}, MaxMessageBytes: 100},
+			model.LogsTailInput{Cursor: &cursor, Seen: []string{"line-a"}, MaxMessageBytes: &msgCap},
+			logs.TailRequest{Cursor: &cursor, Seen: []string{"line-a"}, MaxMessageBytes: 100},
 		},
 	} {
-		assert.Equal(t, c.want, followRequestOf(c.in))
+		assert.Equal(t, c.want, tailRequestOf(c.in))
 	}
 }
 
@@ -281,15 +279,27 @@ func TestFrameOfEachKind(t *testing.T) {
 	notice := logs.Notice{Code: refusal.CodeStreamSkipped, Message: "forbidden"}
 	ended := refusal.New(refusal.CodeFinished, "every container has stopped")
 
-	assert.Equal(t, &model.LogsFollowFrame{Type: model.LogsFollowFrameTypeLine, Record: rec}, frameOf(logs.FollowFrame{Record: rec}))
-	assert.Equal(t, &model.LogsFollowFrame{Type: model.LogsFollowFrameTypeNotice, Notice: &tools.LogsNotice{Code: "stream-skipped", Message: "forbidden"}},
-		frameOf(logs.FollowFrame{Notice: &notice}))
-	assert.Equal(t, &model.LogsFollowFrame{Type: model.LogsFollowFrameTypeEnded, Ended: &tools.LogsNotice{Code: "finished", Message: "every container has stopped"}},
-		frameOf(logs.FollowFrame{Ended: &ended}))
+	assert.Equal(t, &model.LogsTailFrame{Type: model.LogsTailFrameTypeLine, Record: rec}, frameOf(logs.TailFrame{Record: rec}))
+	assert.Equal(t, &model.LogsTailFrame{Type: model.LogsTailFrameTypeNotice, Notice: &tools.LogsNotice{Code: "stream-skipped", Message: "forbidden"}},
+		frameOf(logs.TailFrame{Notice: &notice}))
+	assert.Equal(t, &model.LogsTailFrame{Type: model.LogsTailFrameTypeEnded, Ended: &tools.LogsNotice{Code: "finished", Message: "every container has stopped"}},
+		frameOf(logs.TailFrame{Ended: &ended}))
 }
 
 // A Save or Delete error that is no refusal reaches the wire as it is.
 func TestProviderKeyErrPassesAnUnknownErrorThrough(t *testing.T) {
 	err := errors.New("boom")
 	assert.Same(t, err, providerKeyErr(err))
+}
+
+// A row Kstack cannot apply reads as two rules under its id; the wire lists it
+// once.
+func TestRulePointersListEachIDOnce(t *testing.T) {
+	rules := []permissions.Rule{{ID: "a"}, {ID: "bad", AccessLevel: permissions.Write}, {ID: "bad", AccessLevel: permissions.DataRead}, {ID: "c"}}
+
+	got := rulePointers(rules)
+
+	if len(got) != 3 || got[0].ID != "a" || got[1].AccessLevel != permissions.Write || got[2].ID != "c" {
+		t.Fatalf("rulePointers = %v", got)
+	}
 }

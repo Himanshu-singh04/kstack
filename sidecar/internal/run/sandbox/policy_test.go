@@ -16,15 +16,58 @@ package sandbox
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 )
+
+// foldingCase is a fileOf for a disk that ignores case, which no test can
+// mount: each path is the file its lower-case spelling names.
+func foldingCase() func(string) (fileID, bool) {
+	files := map[string]uint64{}
+	return func(path string) (fileID, bool) {
+		name := strings.ToLower(path)
+		if _, ok := files[name]; !ok {
+			files[name] = uint64(len(files))
+		}
+		return fileID{ino: files[name]}, true
+	}
+}
+
+// A policy's rules are compared by text, so one naming a folder two ways is
+// refused: a Deny in one spelling would be dropped under a Read in the other.
+func TestAPolicyNamingOneFolderTwoWaysIsRefused(t *testing.T) {
+	native := func(paths ...string) []string {
+		for i, p := range paths {
+			paths[i] = filepath.FromSlash(p)
+		}
+		return paths
+	}
+	require.NoError(t, aliased(native("/home/me/code", "/home/me/code/svc", "/home/me/.ssh"), foldingCase()))
+
+	for name, paths := range map[string][]string{
+		"the rules themselves":   {"/home/me/code", "/home/me/Code"},
+		"a folder above them":    {"/home/me/.ssh", "/home/ME/code"},
+		"a rule and one beneath": {"/home/me/code", "/home/me/CODE/.env"},
+	} {
+		require.ErrorContains(t, aliased(native(paths...), foldingCase()), "name one file", name)
+	}
+
+	// The same folder mounted in two places has two names, each real.
+	twice := func(path string) (fileID, bool) {
+		return fileID{ino: uint64(len(filepath.Base(path)))}, filepath.Base(path) == "code"
+	}
+	require.NoError(t, aliased(native("/mnt/a/code", "/srv/b/code"), twice))
+}
 
 // A policy fails Check for each thing it refuses, and passes when every
 // rule is where a run's rules go.
 func TestAPolicyChecks(t *testing.T) {
-	base := resolved(t.TempDir())
+	base := realpath.Resolved(t.TempDir())
 	p := func(rel string) string { return filepath.Join(base, filepath.FromSlash(rel)) }
 	workspace := func() Policy {
 		return Policy{
@@ -34,6 +77,8 @@ func TestAPolicyChecks(t *testing.T) {
 				Kstack: []string{p("data"), p("cache"), p("runtime")},
 				Read:   []string{p("runtime/runs/1"), p("runtime/shell/snapshot.sh")},
 				Write:  []string{p("data/chats/c/workspace"), p("cache/tmp/1")},
+				// home holds a link Kstack followed, as ~ holds a linked ~/.cache.
+				LinkParents: []string{p("home")},
 			},
 			Network: NetworkPolicy{Relays: []Relay{{Port: 6443, Socket: p("runtime/runs/1/proxy.sock")}}},
 		}
@@ -63,7 +108,16 @@ func TestAPolicyChecks(t *testing.T) {
 		"a run's own path holding a Deny path": func(q *Policy) {
 			q.Always.Deny = append(q.Always.Deny, p("runtime/runs/1/secret"))
 		},
-		"a second relay": func(q *Policy) { q.Network.Relays = append(q.Network.Relays, Relay{Port: 1, Socket: p("s")}) },
+		"a Files Write on a link parent": func(q *Policy) {
+			q.Files.Write = append(q.Files.Write, p("big"))
+			q.Always.LinkParents = append(q.Always.LinkParents, p("big"))
+		},
+		"a Files Write above a link parent": func(q *Policy) {
+			q.Files.Write = append(q.Files.Write, p("big"))
+			q.Always.LinkParents = append(q.Always.LinkParents, p("big/cache"))
+		},
+		"an Always Write above a link parent": func(q *Policy) { q.Always.LinkParents = append(q.Always.LinkParents, p("cache/tmp/1/x")) },
+		"a second relay":                      func(q *Policy) { q.Network.Relays = append(q.Network.Relays, Relay{Port: 1, Socket: p("s")}) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			q := workspace()
@@ -90,7 +144,7 @@ func TestOutsideDropsWhatIsOnOrInsideItsPaths(t *testing.T) {
 // A Deny is compiled only where a Files Read or Write reaches it: inside one,
 // on one, or holding one. Anywhere else its path is off limits already.
 func TestADenyIsCompiledOnlyWhereAReadOrWriteReachesIt(t *testing.T) {
-	base := resolved(t.TempDir())
+	base := realpath.Resolved(t.TempDir())
 	d := mkdirs(t, base, "home/.local/share/keyrings", "home/.kube", "srv/tools", "home/.ssh")
 	keyrings, kube, tools, ssh := d[0], d[1], d[2], d[3]
 	p := Policy{
@@ -99,13 +153,30 @@ func TestADenyIsCompiledOnlyWhereAReadOrWriteReachesIt(t *testing.T) {
 	}
 
 	var denied []string
-	for _, r := range p.rules() {
+	for _, r := range compiledRules(t, p) {
 		if r.kind == ruleDeny {
 			denied = append(denied, r.at)
 		}
 	}
 
 	assert.Equal(t, []string{keyrings, kube, filepath.Join(base, "srv")}, denied)
+}
+
+// A Kstack folder inside another is denied once, with the one around it.
+func TestAKstackFolderInsideAnotherIsDeniedOnce(t *testing.T) {
+	base := realpath.Resolved(t.TempDir())
+	d := mkdirs(t, base, "state/logs", "state", "data")
+	logs, state, data := d[0], d[1], d[2]
+	p := Policy{Files: FilePolicy{Read: []string{base}}, Always: AlwaysPolicy{Kstack: []string{logs, state, data}}}
+
+	var denied []string
+	for _, r := range compiledRules(t, p) {
+		if r.kind == ruleDeny {
+			denied = append(denied, r.at)
+		}
+	}
+
+	assert.Equal(t, []string{state, data}, denied)
 }
 
 func TestLimitsAreChecked(t *testing.T) {

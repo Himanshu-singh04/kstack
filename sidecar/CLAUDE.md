@@ -2,17 +2,20 @@
 
 A Go binary the Tauri host starts. It serves GraphQL and a gRPC control channel and owns all
 Kubernetes logic. **No TCP**: it listens on a Unix socket (named pipe on Windows), prints
-`READY unix:<path>` and exits on `SIGINT`/`SIGTERM` or **stdin EOF**. `--data-dir`, `--cache-dir`
-and `--runtime-dir` are required and absolute, with no `..` on Unix; tests pass `t.TempDir()`.
+`READY unix:<path>` and exits on `SIGINT`/`SIGTERM` or **stdin EOF**. **It places Kstack's folders
+itself** (`internal/app/layout`, from its environment's roots), as the host places its own from the
+same roots; `layout/testdata/layouts.json` pins both. The host passes only
+`--runtime-dir`, required and absolute, with no `..` on Unix, and `--dev`, its profile. Run tests point the roots at
+`t.TempDir()` (`scratchRoots`). → [ADR](../docs/adr/2026-11-23-the-sidecar-places-kstacks-folders-itself.md).
 
-**`<data-dir>/app.db` belongs to `internal/appdb`, and the app owns it.** `build`
+**`<data>/app.db` belongs to `internal/appdb`, and the app owns it.** `build`
 (`internal/app/runtime.go`) opens it before any service, under the data directory's lock, and hands the `*appdb.DB` to each service that uses it;
 a service closes only the statements it prepared. `appdb.Open` gives a one-connection migrated
 writer and a `query_only` reader, plus a janitor. A service's statements are a `sqlstmt.Set` on
 `db.Write, db.Read`. A table change is the next numbered migration (*Persisted formats*). Tests open the
-DB through `appdb/appdbtest`, never `appdb.Open`. **The change bus**: `Notify(key)` after a commit,
-never inside it; `Subscribe` before the first read; pings coalesce, so never count them. The keys
-are all named in `appdb.go`. `NewID()` mints UUIDv7; `ValidateUUID` accepts only canonical v4/v7.
+DB through `appdb/appdbtest`, never `appdb.Open`. **The change bus**: `Notify(key)` after commit,
+never in it; `ListenForChanges` before the first read; never count notices, which coalesce. The keys
+are named in `appdb.go`. `NewID()` mints UUIDv7; `ValidateUUID` accepts only canonical v4/v7.
 → [ADR: the app owns app.db](../docs/adr/2026-09-16-the-app-owns-app-db.md),
 [ADR: a shipped schema changes only by a new migration](../docs/adr/2026-11-08-a-shipped-schema-changes-only-by-a-new-migration.md).
 
@@ -20,10 +23,13 @@ are all named in `appdb.go`. `NewID()` mints UUIDv7; `ValidateUUID` accepts only
 
 **`app/paths.go` names every path under the three directories** (its doc comment
 is the tree). Each owner gets its own `Paths` (`cluster.Paths`, `bash.Paths`), naming no other.
-**Each subtree has one owner**, which makes it 0700, sweeps and removes it. The host's
-log, config and state directories are fenced (`bash.Paths.DeniedDirs`), and a subfolder
-linked at start ([ADR](../docs/adr/2026-11-22-a-linked-subfolder-of-kstacks-directories-is-fenced.md)).
-→ [ADR: each file in the platform's directory for its
+**Each subtree has one owner**, which makes it 0700, sweeps and removes it.
+
+**`app.ResolveFolders` follows links once, before the log opens**, checks the layout, then
+makes the data and cache 0700. `Config.Folders` is resolved and fenced (`DeniedDirs`);
+`makeSubfolders` refuses a linked subfolder; nothing writes a link's parent. →
+[ADR](../docs/adr/2026-11-24-follow-a-link-to-a-kstack-folder-once-at-start-and-refuse-one-below-it.md),
+[ADR: each file in the platform's directory for its
 kind](../docs/adr/2026-09-27-kstacks-files-follow-the-platforms-directory-kinds.md).
 
 **One sidecar per data directory.** `build` locks `<data>/sidecar.lock` (`internal/lib/filelock`:
@@ -44,7 +50,7 @@ packages each have a `CLAUDE.md` of their own, loaded when you work in them:
 | --- | --- |
 | `internal/services/cluster/CLAUDE.md` | clusters, caches, kinds, cached data; the private leaves `kubeconn`, `kubesync`, `kubestore`; streams and watches |
 | `internal/services/logs/CLAUDE.md` | the log cache (`logstore`), the line vocabulary (`logline`), refusals (`refusal`), the kubelet reader (`kubelet`), pages, follows, tailers |
-| `internal/services/settings/CLAUDE.md` | `settings.json`, `jsonsettings`, the frozen `PATH`, folder grants, executables |
+| `internal/services/settings/CLAUDE.md` | the settings' `app.db` tables: `settings` (the switches, the `PATH`, the tools), modes, rules, folder grants, executables |
 | `internal/llm/CLAUDE.md` | dialects, providers, the record's blocks, the wires, the fake |
 | `internal/run/CLAUDE.md` | the login shell, the session, the sandbox, permissions, the cluster proxy |
 | `internal/tools/CLAUDE.md` | the box, actions and results, each tool (Bash, Read/Write/Edit, WebFetch, KubeQuery, LogsView, LogsRead, LogsWatch, web search), `fileguard`, `logsinput` |
@@ -55,7 +61,7 @@ packages each have a `CLAUDE.md` of their own, loaded when you work in them:
 | `internal/services/connectors/aws/CLAUDE.md` | the AWS connector: `aws login`'s sign-in, a DPoP-bound session in the keyring, an `aws.CredentialsProvider` |
 | `internal/services/connectors/github/CLAUDE.md` | the GitHub connector: the device flow, a token in the keyring for the proxy |
 | `internal/services/connectors/google/CLAUDE.md` | the Google connector: Google's sign-in on the engine, signing Vertex AI in the user's project |
-| `internal/services/connectors/kstackcloud/CLAUDE.md` | the Kstack Cloud connector: the Kstack Cloud account on the engine, behind `authState` and the tray |
+| `internal/services/connectors/kstackcloud/CLAUDE.md` | the Kstack Cloud connector: the Kstack Cloud account on the engine, behind `authStateWatch` and the tray |
 
 ## Layout
 
@@ -81,8 +87,9 @@ login shell **before anything reads the environment**. **`READY` promises a sock
 startup**: it prints after the bind, before `Start`.
 
 **Logging** (`internal/lib/logging`): one JSON object per line, keyed as the host keys its own;
-**nothing here formats a human-readable line**. A bad `--log-file` falls back to stderr and never
-stops the sidecar. → [ADR: JSON logs rendered by the
+**nothing here formats a human-readable line**. The sidecar writes `sidecar.log`, rotated by size, in
+the layout's log folder, which it makes owner-only (`openLog`); a folder or file it cannot make or
+open leaves it on stderr, and never stops it. → [ADR: JSON logs rendered by the
 host](../docs/adr/2026-09-08-json-logs-rendered-by-the-host.md), [ADR: two processes, two log
 files](../docs/adr/2026-09-08-two-processes-two-log-files.md).
 
@@ -141,7 +148,8 @@ Full picture: [`docs/security-model.md`](../docs/security-model.md).
   through `applyEnvOverrides`, a no-op without `-tags debug` (`make build-sidecar-dev` builds one, for a
   run with no host), via the `getenv` it is handed; `KSTACK_FAULTS`, which fails cluster requests,
   is among what it reads. `KSTACK_LOG_LEVEL` is the one variable a release build reads directly:
-  a log level redirects nothing.
+  a log level redirects nothing. **The folder roots** (`layout.RootsFromEnv`) are read in every
+  build too: the host places its own from the same variables.
   **Provider keys are the exception**: read in every build, registered with `safe.AddSecret`
   before the logger exists, then stripped from the process (`takeProviderKeys`); the shell's keys
   join `Config.LLMKeys` and are never set on the process. `config_test.go` pins it. → [provider
@@ -194,9 +202,9 @@ same name. A sandboxed run reads it at its start; a command outside the sandbox 
 
 ## Tool settings (`internal/services/toolsettings`)
 
-**`tool_settings`, a row per tool per scope overriding on.** Only every cluster's scope is
-written; turning a tool back on keeps its row. A row for a tool the box lacks, or turning off one
-listed `AlwaysOn` (TaskStop), is ignored. The chat
+**A `tools.<name>.enabled` row of `settings` per tool, overriding on.** Only every cluster's
+scope is written; turning a tool back on keeps its row; a value Kstack cannot use is off. A row
+for a tool the box lacks, or turning off one listed `AlwaysOn` (TaskStop), is ignored. The chat
 service reads it where it reserves a turn. → [ADR](../docs/adr/2026-11-21-tool-settings-are-rows-in-app-db.md),
 [security record](../docs/security/2026-11-20-the-user-turns-tools-off.md).
 
@@ -218,7 +226,7 @@ may have signed in as someone else. Every failure is `ErrNoToken`. →
 
 **A connector is an account on a service that Kstack signs in to, and whose requests it may then
 sign**, one package each: `chatgpt`, `openrouter`, `aws`, whose credentials nothing uses yet,
-`github`, whose token GitHub's proxy sends, `google`, which signs Vertex AI, and `kstackcloud`, the Kstack Cloud account, which signs nothing. Each has `New`, `State`, `Subscribe`, `Connect`, `Disconnect` and `Close`; a model
+`github`, whose token GitHub's proxy sends, `google`, which signs Vertex AI, and `kstackcloud`, the Kstack Cloud account, which signs nothing. Each has `New`, `State`, `WatchState`, `Connect`, `Disconnect` and `Close`; a model
 provider's connector is also its `providercredentials.Connector`, which signs its rows. **Each `New` is `Restoring` and makes no keyring call**: it
 reads on a goroutine, `Restored()` closes once it has published, a credential asked for meanwhile
 waits, and a change answers `ErrRestoring`. → [ADR](../docs/adr/2026-11-20-a-launch-restores-keyring-credentials-in-the-background.md).
@@ -239,7 +247,7 @@ the last run. Concurrent reads share one run; the exec is a field.
 
 ## Kubeconfig (`internal/services/kubeconfig`)
 
-**The one reader of the user's kubeconfig.** Nothing else watches the file, calls `clientcmd`, or builds a `rest.Config`. `New` reads nothing, not even `KUBECONFIG`; `Start` reads, after `app.New`'s shell import, so a GUI launch sees the login shell's file list. `Get()` returns the last snapshot plus whether a read has happened; `Subscribe()` is current-on-subscribe; `Close()` ends every subscription in the process, so only the app calls it.
+**The one reader of the user's kubeconfig.** Nothing else watches the file, calls `clientcmd`, or builds a `rest.Config`. `New` reads nothing, not even `KUBECONFIG`; `Start` reads, after `app.New`'s shell import, so a GUI launch sees the login shell's file list. `Get()` returns the last snapshot plus whether a read has happened; `WatchConfigState()` is current-on-subscribe; `Close()` ends every subscription in the process, so only the app calls it.
 
 `RESTConfig(contextName)` resolves one context to credentials and the pool's cache key: one snapshot per call; only a config the loading rules produced; the key excludes the context name, covers static exec/auth-provider config and `proxy-url`, and length-prefixes every value. Sentinels: `ErrContextNotFound` (also for an empty name) and `ErrNotRead`. Not memoized.
 
@@ -273,7 +281,7 @@ the SDK runs that one with the sidecar's own. The package is built for Unix alon
 
 **The user's Google access token, for `run/gcpproxy`.** `Source` runs `gcloud config config-helper`
 off the sidecar's `PATH`, as `gke-gcloud-auth-plugin` does: no earlier than a run's mount with
-`sandbox.gcp` on. It holds the token until a minute before expiry and a failure for 30 s, shares one
+Google Cloud's switch on. It holds the token until a minute before expiry and a failure for 30 s, shares one
 run among callers, and registers the token with `safe` until it expires. The read after a `Drop`
 forces gcloud to refresh, which otherwise answers its own cached token. Its stderr is never read.
 → [ADR](../docs/adr/2026-11-17-google-cloud-is-reached-with-the-active-gcloud-accounts-token.md).
@@ -292,6 +300,25 @@ cd sidecar && go tool gqlgen generate
 
 Implement the panicking stubs it appends to `schema.resolvers.go`. **Never hand-edit `generated.go`/`models_gen.go`.** Re-run the frontend `pnpm codegen`. Renaming a schema file is a two-pass regen: delete the old `*.resolvers.go` between passes and check no body came through as `panic("not implemented")`.
 
+## Queries and subscriptions
+
+A data access (a query, or an API that keeps delivering after the call returns) has a contract, and is named for it. Choose the contract first; [`docs/data-access.md`](../docs/data-access.md) states each one.
+
+| Contract | Go method | GraphQL field |
+| --- | --- | --- |
+| Get, List, Fetch | `Get<Noun>`, `List<Noun>s`, `Fetch<Noun>` | `<noun>Get`, `<noun>List`, `<noun>Fetch` |
+| Collection watch | `Watch<Noun>Collection` | `<noun>CollectionWatch` |
+| State, keyed state watch | `Watch<Noun>State`, `…KeyedState` | `<noun>StateWatch`, `…KeyedStateWatch` |
+| Event, sample feed | `Subscribe<Noun>EventFeed`, `…SampleFeed` | `<noun>EventFeed`, `…SampleFeed` |
+| Cursor tail | `Tail<Noun>FromCursor` | `<noun>Tail` |
+| Change, broadcast notification | `ListenFor<Noun>Changes`, `…Notifications` | none: they stay in the sidecar |
+
+- A method drops a noun its receiver names (`Caches().WatchCollectionByCluster`); a scope is a `By<Scope>` suffix in Go and an argument in GraphQL.
+- A service method that opens with `Get`, `List`, `Fetch`, `Watch`, `Tail` or `Listen`, or a feed method with `Subscribe`, has that verb's contract. A poller or file watcher takes another verb.
+- A state watch sends its value on subscribe. A change notification sends nothing until a change, so listen before the first read.
+- A Watch, Feed or Tail that can fail returns `*Stream[T]`; its resolver goes through `subscriptionStream`, which turns `Err()` into the `subscriptionFailed` frame. Every one ends with its `ctx`.
+- A field's description opens with its contract. A query with no caller is removed.
+
 ## Patterns
 
 - A type's methods live in the type's file; a helper belongs to whoever calls it, and only what more than one needs goes on the service.
@@ -299,7 +326,6 @@ Implement the panicking stubs it appends to `schema.resolvers.go`. **Never hand-
 - Fan-in from producers that come and go → `gochan` `mpsc` with `WithKeepOpen`, a sender per producer; without the option the hub closes for good once no sender is open.
 - **Every outgoing request names the app** (`version.UserAgent()`, `kstack-desktop/<version> (<GOOS>/<GOARCH>)`) ahead of its own: a new `http.Client` takes `version.Transport`, a proxy calls `version.Prefix`. Exception: the AWS SDK appends the bare token.
 - Work to do is a queue, not a bus: `internal/lib/workqueue`, one `Queue` per job. `Done` is owed for every key taken.
-- Subscription resolvers emit the current snapshot first, then deltas (`mapStream`), and honor `ctx.Done()`.
 - Unexported functional options for test seams; exported `New` takes production knobs only.
 - **Production code reaches the API server through `kubeconn.Connection`'s `Dynamic` client or raw requests on its `HTTPClient`.** Never import `k8s.io/api/...`, `client-go/discovery` or the typed clientset (`client-go/kubernetes`): `kubernetes/scheme` links every API group, about 16 MB. Tests may use them. `make vet-go` and CI fail on them (`scripts/check-sidecar-deps.sh`).
 
@@ -320,13 +346,11 @@ same commit.** What the sidecar's side of it looks like:
 - **A JSON column**: rides `app.db`'s version, so the change is an `app.db` migration.
 - **A path under `<data>` or `<cache>`**: never renamed, moved or removed. There is no app-level
   data migration yet, so the layout only grows: a new path is its owner's to create.
-- **`settings.json`**: a field's layout change bumps `schemaVersion` and upgrades in
-  `jsonsettings.Open`; a newer file is read and its keys kept.
 
 A refusal reaches the user. `sqlitemigrate` refuses a newer file with `*NewerSchemaError`, which `build`
 turns into *app.db was written by a newer Kstack (…)*; the error's own text is the reason, logged
 as `app init`. When `app.New` fails, `run` also prints `FATAL <reason>` on stdout for whatever
-spawned it; the host shows it on the start screen. Tests make a newer file with
+spawned it, as `main` does for a bad flag or root; the host shows it on the start screen. Tests make a newer file with
 `sqlitemigrate/sqlitemigratetest`'s `StampNewer` and checksum a migration set with its
 `Checksums`.
 
@@ -342,7 +366,7 @@ spawned it; the host shows it on the start screen. Tests make a newer file with
 - A fake that notifies the test uses `testutil.Signal` (single-shot) or `testutil.Probe[T]` (repeating, drops oldest). A consumer doing edge detection needs a lossless fan-out instead.
 - `make test-changed` while working, `make test-go` for the whole suite, `make lint-go` (gofmt), `make vet-go` (go vet and staticcheck on every GOOS, linux/arm64 and each build tag; silence a staticcheck finding with `//lint:ignore <check> <reason>`). `make check-changed` runs `make vet-go-changed` instead: go vet and go fix on the changed packages and go vet on their importers, on this machine's platform. `ALL_PLATFORMS=1` adds staticcheck and every other GOOS and tag. CI checks the rest. Run `gofmt -w` before committing.
 - **`make vet-go` and CI fail on code `go fix` would rewrite** (`scripts/check-go-fix.sh`), on every GOOS, on linux/arm64, and on the `debug`, `livecache` and `liveswitch` tags. Run `go fix -stringsbuilder=false ./...` and review the result; `stringsbuilder` stays off.
-- **CI's race step runs `go test -race -short ./...`.** A sweep too slow for the race detector shrinks under `testing.Short()`; a test never skips under it. The nightly stress run passes no `-short`, so the full sweep still runs.
+- **CI's race step runs `go test -race -short ./...`** with `GORACE=atexit_sleep_ms=0`. A sweep too slow for the race detector shrinks under `testing.Short()`; a test never skips under it. The nightly stress run sets neither `-short` nor `GORACE`, so the full sweep and the exit sleep run.
 - A test outside `services/cluster` that needs a real cache store uses `cluster/clustertest` (`NewStore`, `Apply`, `Delete`, `Mirror`, `Read`); it carries the query views. Its `Connection` is one a test can `Retire`.
 
 **A nightly stress run hunts concurrency bugs** (`.github/workflows/stress.yml`): every CI

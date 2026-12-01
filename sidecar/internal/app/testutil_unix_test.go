@@ -183,8 +183,8 @@ func shortTemp(t *testing.T) string {
 // names, testutil.RequireSandbox decides.
 func toolsFolder(t *testing.T, names ...string) string {
 	t.Helper()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
+	// Not under /tmp, which a typed folder's check refuses on Linux.
+	dir := testutil.GrantableDir(t)
 	for _, name := range names {
 		bin, err := exec.LookPath(name)
 		if err != nil {
@@ -210,21 +210,25 @@ func requireSandbox(t *testing.T) {
 
 // startE2E starts the app over a fake cluster and waits for the cluster to be
 // identified, so a sandboxed run can claim its connection. Each of with changes
-// the app's Config before New. Without a sandbox, kubectl or jq,
+// the app's Config before New. Without a sandbox, kubectl, jq, curl or git,
 // testutil.RequireSandbox decides.
+//
+// git is linked so a run finds the git testutil.GitOrigin serves with, ahead
+// of macOS's /usr/bin/git: an xcrun shim, whose lookup can take tens of
+// seconds under the sandbox on a fresh runner.
 func startE2E(t *testing.T, with ...func(*Config)) *e2e {
 	t.Helper()
 	requireSandbox(t)
-	bin := toolsFolder(t, "kubectl", "jq", "curl")
+	bin := toolsFolder(t, "kubectl", "jq", "curl", "git")
 
 	cluster := serveFakeCluster(t)
 	dir := t.TempDir()
 	kubeconfig := filepath.Join(dir, "kubeconfig")
 	writeClusterKubeconfig(t, kubeconfig, cluster)
 	data := filepath.Join(dir, "data")
+	require.NoError(t, os.Mkdir(data, 0o700))
 	fake := llm.NewFake(0)
-	shellPath := append([]string{bin}, filepath.SplitList(loginshell.DefaultPath)...)
-	cfg := Config{KubeconfigPath: kubeconfig, DataDir: data, RuntimeDir: shortTemp(t), launchPath: shellPath, fake: fake}
+	cfg := Config{KubeconfigPath: kubeconfig, Folders: Folders{Data: data, Runtime: shortTemp(t)}, launchPath: filepath.SplitList(loginshell.DefaultPath), fake: fake}
 	for _, w := range with {
 		w(&cfg)
 	}
@@ -234,10 +238,9 @@ func startE2E(t *testing.T, with ...func(*Config)) *e2e {
 	startApp(t, a)
 	srv := httptest.NewServer(a)
 	t.Cleanup(srv.Close)
-	// No folder under the temp directory is open, so the sync leaves bin
-	// pending until the user includes it.
-	raw := graphql(t, srv.URL, `mutation { sandboxPathInclude(dir: "`+bin+`", target: "`+bin+`") { dir } }`)
-	require.Contains(t, raw, `"dir":"`+bin+`"`, raw)
+	// No run reads bin, so it is searched once the user types it.
+	raw := graphql(t, srv.URL, `mutation { sandboxPathSet(value: "`+bin+`:$PATH") { value } }`)
+	require.Contains(t, raw, `"value":"`+bin+`:$PATH"`, raw)
 
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(data, "app.db")+"?mode=ro")
 	require.NoError(t, err)
@@ -245,22 +248,20 @@ func startE2E(t *testing.T, with ...func(*Config)) *e2e {
 
 	e := &e2e{url: srv.URL, fake: fake, cluster: cluster, db: db}
 	require.Eventually(t, func() bool {
-		var resp struct {
-			Data struct {
-				Clusters []struct {
-					ID     string `json:"id"`
-					Status struct {
-						Server struct {
-							UID *string `json:"uid"`
-						} `json:"server"`
-					} `json:"status"`
-				} `json:"clusters"`
-			} `json:"data"`
+		clusters, err := clusterSnapshot(srv.URL, `status { server { uid } }`)
+		if err != nil {
+			return false
 		}
-		raw := graphql(t, srv.URL, `{ clusters { id status { server { uid } } } }`)
-		require.NoError(t, json.Unmarshal([]byte(raw), &resp), raw)
-		for _, c := range resp.Data.Clusters {
-			if c.Status.Server.UID != nil && *c.Status.Server.UID == fakeUID {
+		for _, raw := range clusters {
+			var c struct {
+				ID     string `json:"id"`
+				Status struct {
+					Server struct {
+						UID *string `json:"uid"`
+					} `json:"server"`
+				} `json:"status"`
+			}
+			if json.Unmarshal(raw, &c) == nil && c.Status.Server.UID != nil && *c.Status.Server.UID == fakeUID {
 				e.clusterID = c.ID
 				return true
 			}

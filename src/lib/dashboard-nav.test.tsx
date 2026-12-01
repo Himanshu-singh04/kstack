@@ -16,28 +16,30 @@ import { renderHook } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// The hook composes `useWatchSubscription` with the active-context → cluster/cache
-// join and a cache-aware guard. Mock those seams so the test drives the delta stream +
+import type { ServerKind } from './dashboard-resources';
+
+// The hook composes `useFoldedSubscription` with the active-context → cluster/cache
+// join and a cache-aware guard. Mock those seams so the test drives the collection watch +
 // cache state directly, without a real GraphQL client. The mock stands in for the
 // accumulator: it captures the reducer and returns the accumulated data, so `pushFrame`
 // folds a delta through the real reducer just as the live hook would.
-const { useWatchSubscriptionMock } = vi.hoisted(() => ({ useWatchSubscriptionMock: vi.fn() }));
+const { useFoldedSubscriptionMock } = vi.hoisted(() => ({ useFoldedSubscriptionMock: vi.fn() }));
 const { useClustersMock, useActiveKubeContextMock } = vi.hoisted(() => ({
   useClustersMock: vi.fn(),
   useActiveKubeContextMock: vi.fn(),
 }));
 // Transport state as the stand-in reports it; `pushReset` models a reconnect (the real
-// reset semantics are covered in use-watch-subscription.test.tsx).
+// reset semantics are covered in use-folded-subscription.test.tsx).
 const { statusState } = vi.hoisted(() => ({
   statusState: { snapshot: { connected: true, generation: 0 } },
 }));
 
-vi.mock('@/lib/graphql/use-watch-subscription', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/graphql/use-watch-subscription')>()),
-  useWatchSubscription: useWatchSubscriptionMock,
+vi.mock('@/lib/graphql/use-folded-subscription', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/graphql/use-folded-subscription')>()),
+  useFoldedSubscription: useFoldedSubscriptionMock,
 }));
-// The provider hook alone is mocked; `applyChange` and the lookups stay real, so the
-// delta accumulation under test runs unaltered.
+// The provider hook alone is mocked; the lookups stay real, so the collection
+// accumulation under test runs unaltered.
 vi.mock('@/lib/clusters', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/clusters')>()),
   useClusters: useClustersMock,
@@ -48,7 +50,7 @@ vi.mock('@/lib/namespace-scope', () => ({
   useNamespaceScope: () => ({ namespace: undefined, setNamespace: () => {} }),
 }));
 
-const { useDashboardNav } = await import('./dashboard-nav');
+const { useDashboardNav, useDashboardNavPlace } = await import('./dashboard-nav');
 const { buildDashboardNav } = await import('./dashboard-resources');
 const { ClusterCachedDataKindsProvider } = await import('./cluster-cached-data-kinds');
 
@@ -109,16 +111,18 @@ let lastArgs: { variables?: { cacheID?: string }; pause?: boolean } | undefined;
 let lastReducer: ((prev: unknown, frames: unknown[]) => unknown) | undefined;
 
 function pushFrame(type: string, kind: unknown, cacheID = lastArgs?.variables?.cacheID) {
-  acc = lastReducer!(acc, [{ clusterCachedDataKindsWatch: { type, cacheID, namespace: '', kind } }]);
+  acc = lastReducer!(acc, [{ clusterCachedDataKindCollectionWatch: { type, cacheID, namespace: '', kind } }]);
 }
 
 // The Bookmark closing the snapshot: what flips the watch from connecting to live.
 function pushBookmark(cacheID = lastArgs?.variables?.cacheID) {
-  acc = lastReducer!(acc, [{ clusterCachedDataKindsWatch: { type: 'Bookmark', cacheID, namespace: '', kind: null } }]);
+  acc = lastReducer!(acc, [
+    { clusterCachedDataKindCollectionWatch: { type: 'Bookmark', cacheID, namespace: '', kind: null } },
+  ]);
 }
 
 // A transport reconnect: the exchange bumps the op's generation on the new
-// connection's `open`, which is what makes useWatchSubscription reset its
+// connection's `open`, which is what makes useFoldedSubscription reset its
 // accumulator (fold onto a clean slate, and mask any not-yet-refolded state).
 function pushReset() {
   acc = undefined;
@@ -132,7 +136,7 @@ beforeEach(() => {
   lastReducer = undefined;
   statusState.snapshot = { connected: true, generation: 0 };
   useActiveKubeContextMock.mockReturnValue({ context: 'prod' });
-  useWatchSubscriptionMock.mockImplementation((args: typeof lastArgs, reducer: typeof lastReducer) => {
+  useFoldedSubscriptionMock.mockImplementation((args: typeof lastArgs, reducer: typeof lastReducer) => {
     lastArgs = args;
     lastReducer = reducer;
     return { data: acc, connected: statusState.snapshot.connected };
@@ -387,5 +391,47 @@ describe('useDashboardNav', () => {
     const { result } = renderNav();
     expect(result.current.active).toBe(true);
     expect(result.current.phase).toBe('connecting');
+  });
+});
+
+describe('useDashboardNavPlace', () => {
+  it('places a curated kind before the Bookmark, and after it only a kind it is handed', () => {
+    useClustersMock.mockReturnValue({ clusters: [clusterFixture({ status: 'True', reason: 'Watching' })] });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <ClusterCachedDataKindsProvider enabled>{children}</ClusterCachedDataKindsProvider>
+    );
+    const hpa = { ...HPA, printerColumns: [] };
+    type Props = { id: string; kind?: ServerKind };
+    const initialProps: Props = { id: 'autoscaling/horizontalpodautoscalers' };
+    const { result, rerender } = renderHook(({ id, kind }: Props) => useDashboardNavPlace(id, kind), {
+      wrapper,
+      initialProps,
+    });
+
+    pushFrame('Added', HPA);
+    rerender({ id: 'autoscaling/horizontalpodautoscalers' });
+    expect(result.current).toBeUndefined();
+    rerender({ id: 'pods' });
+    expect(result.current).toEqual({ section: 'namespace', sectionLabel: 'Namespace', group: 'Workloads' });
+
+    pushBookmark();
+    rerender({ id: 'autoscaling/horizontalpodautoscalers', kind: hpa });
+    expect(result.current).toEqual({ section: 'namespace', sectionLabel: 'Namespace', group: 'Workloads' });
+    // The caller searched the landed catalog and missed: even a curated id has no place.
+    rerender({ id: 'pods' });
+    expect(result.current).toBeUndefined();
+  });
+
+  it('places a kind it is handed while the catalog replays', () => {
+    useClustersMock.mockReturnValue({ clusters: [clusterFixture({ status: 'True', reason: 'Watching' })] });
+    const { result } = renderHook(
+      () => useDashboardNavPlace('autoscaling/horizontalpodautoscalers', { ...HPA, printerColumns: [] }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <ClusterCachedDataKindsProvider enabled>{children}</ClusterCachedDataKindsProvider>
+        ),
+      },
+    );
+    expect(result.current).toEqual({ section: 'namespace', sectionLabel: 'Namespace', group: 'Workloads' });
   });
 });

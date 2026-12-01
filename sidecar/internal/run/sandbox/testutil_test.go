@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/lib/testutil"
 )
 
@@ -78,4 +79,26 @@ const coverWarning = "warning: GOCOVERDIR not set, no coverage data emitted\n"
 // withoutCoverWarning is out less every coverWarning in it.
 func withoutCoverWarning(out []byte) string {
 	return strings.ReplaceAll(string(out), coverWarning, "")
+}
+
+// canonicalOf is paths, canonical.
+func canonicalOf(t *testing.T, paths ...string) []string {
+	t.Helper()
+	c, err := realpath.Canonical(paths)
+	require.NoError(t, err)
+	return c
+}
+
+// compiledRules is the rules p compiles to, unchecked.
+func compiledRules(t *testing.T, p Policy) []rule {
+	t.Helper()
+	c, err := p.canonicalPaths()
+	require.NoError(t, err)
+	return p.rules(c)
+}
+
+// checked is why r cannot start, or nil.
+func checked(r Run) error {
+	_, err := r.check()
+	return err
 }

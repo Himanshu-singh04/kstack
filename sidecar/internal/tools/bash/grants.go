@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/kstackhq/kstack/sidecar/internal/lib/realpath"
 	"github.com/kstackhq/kstack/sidecar/internal/run/sandbox"
 	"github.com/kstackhq/kstack/sidecar/internal/run/session"
 	"github.com/kstackhq/kstack/sidecar/internal/services/settings"
@@ -29,27 +30,31 @@ import (
 // A folder granted twice keeps the wider grant, and one under a read-write
 // folder is dropped, since that rule covers it and Check refuses any rule
 // beneath a Write rule. It reads the disk.
-func (t *Tool) grantRules(folders []session.Folder, open sandbox.FilePolicy, never []string, entries []settings.PathEntry) sandbox.FilePolicy {
+func (t *Tool) grantRules(folders []session.Folder, open sandbox.FilePolicy, never, noWrite []string) sandbox.FilePolicy {
 	if len(folders) == 0 {
 		return sandbox.FilePolicy{}
 	}
-	zones := settings.Zones{Never: slices.Concat(never, t.denied), Open: open, Home: t.home, NoWrite: sandbox.NoWrite(t.home)}
-	pathFolders := settings.PathEntryFolders(entries)
+	zones := settings.Zones{Never: slices.Concat(never, t.denied), Open: open, Home: t.home, NoWrite: sandbox.NoWrite(t.home), Links: t.links}
 	var passed []string
 	writable := map[string]bool{}
 	for _, f := range folders {
-		if err := settings.CheckStoredFolder(f.Path, f.Write, zones, pathFolders); err != nil {
+		if err := settings.CheckStoredFolder(f.Path, f.Write, zones, noWrite); err != nil {
 			slog.Info("folder grant left out of a run", "folder", f.Path, "reason", err.Error())
 			continue
 		}
-		if _, seen := writable[f.Path]; !seen {
-			passed = append(passed, f.Path)
+		// One folder under two names is one rule: a policy naming it twice
+		// is refused.
+		path := f.Path
+		if i := slices.IndexFunc(passed, func(p string) bool { return realpath.Same(p, path) }); i >= 0 {
+			path = passed[i]
+		} else {
+			passed = append(passed, path)
 		}
-		writable[f.Path] = writable[f.Path] || f.Write
+		writable[path] = writable[path] || f.Write
 	}
 	var rules sandbox.FilePolicy
 	for _, p := range passed {
-		underWrite := slices.ContainsFunc(passed, func(w string) bool { return w != p && writable[w] && sandbox.Under(p, []string{w}) })
+		underWrite := slices.ContainsFunc(passed, func(w string) bool { return w != p && writable[w] && realpath.Under(p, w) })
 		switch {
 		case underWrite:
 		case writable[p]:
